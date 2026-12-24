@@ -1,0 +1,14 @@
+# huruexciter - low harmonic synthesis for small speakers
+mode = mix1
+meter = out
+input = 0.00
+ax_mix = 6.80
+output = -2.00
+noise = 0.00
+mains = off
+hp = 420.0
+drive = 16.00
+bias = 0.420
+thresh = -45.0
+phase = 1250.0
+oversample = 4

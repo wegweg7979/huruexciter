@@ -1,0 +1,547 @@
+/* huruexciter_dsp.c - aural exciter DSP core.
+ *
+ * Signal path per channel:
+ *   in * input gain
+ *     -> HPF (2nd-order Butterworth, hp_hz)                  = band h
+ *     -> peak envelope -> threshold gate (12 dB window)
+ *     -> asymmetric tanh harmonic creator (drive/bias), oversampled 1/2/4x
+ *     -> blend linear h <-> nonlinear f by the gate
+ *     -> DC blocker
+ *     -> MIX2 allpass at phase_hz (always running)
+ *     -> mode blend with dry (aligned to oversampler latency)
+ *     -> + modeled hiss / mains hum
+ *     -> * output gain
+ *
+ * The harmonic creator is normalized to unity small-signal slope so quiet
+ * material below the gate threshold passes through the exciter band cleanly.
+ */
+#include "huruexciter_dsp.h"
+
+#include <math.h>
+#include <stdint.h>
+#include <string.h>
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define HX_CTRL 64
+#define HX_MIX2_SCALE 0.45f
+#define HX_BP_DEPTH 0.12f
+#define HX_NOISE_WHITE 0.00625f
+#define HX_NOISE_LP 0.65f
+#define HX_GATE_RANGE_DB 12.0f
+
+/* ---- halfband oversampler ----------------------------------------------
+ * Copied from the hurusat halfband cascade (95-tap long stage next to the
+ * base rate, 31-tap outer stages) so the exciter's alias behaviour matches
+ * the family. The latency is compensated with a fractional delay on the dry
+ * and linear-band paths. */
+
+#define HX_K_SHORT 1
+#define HX_K_LONG  0
+static float g_E[2][HX_HB_M];
+static float g_O[2][HX_HB_M];
+static float g_C[2];
+static int   g_M[2];
+static int   g_mask[2];
+static int   g_kernels_ready;
+
+static void build_kernel(int set, int N)
+{
+    double h[128];
+    int c = (N - 1) / 2;
+    for (int k = 0; k < N; ++k) {
+        double x = (k - c) * 0.5;
+        double sg = fabs(x) < 1e-12 ? 1.0 : sin(M_PI * x) / (M_PI * x);
+        double w = 0.42 - 0.5 * cos(2.0 * M_PI * k / (N - 1))
+                 + 0.08 * cos(4.0 * M_PI * k / (N - 1));
+        h[k] = sg * w;
+    }
+    int M = (N + 1) / 2;
+    int mask = 64;
+    for (int j = 0; j < M; ++j) g_E[set][j] = (float)h[2 * j];
+    for (int j = 0; j < M - 1; ++j) g_O[set][j] = (float)h[2 * j + 1];
+    g_O[set][M - 1] = 0.0f;
+    g_C[set] = (float)h[c];
+    g_M[set] = M;
+    g_mask[set] = mask - 1;
+}
+
+static void build_kernels(void)
+{
+    if (g_kernels_ready) return;
+    build_kernel(HX_K_LONG, 95);
+    build_kernel(HX_K_SHORT, 31);
+    g_kernels_ready = 1;
+}
+
+static inline void hb_up(HxHb *hb, int set, float x, float *out)
+{
+    int M = g_M[set], mask = g_mask[set];
+    hb->hist[hb->pos & mask] = x;
+    hb->pos++;
+    int p = hb->pos;
+    const float *e = hb->hist;
+    float a = 0.0f;
+    for (int j = 0; j < M; ++j)
+        a += g_E[set][j] * e[(p - 1 - j) & mask];
+    int cd = ((M * 2 - 1) / 2 - 1) / 2;
+    out[0] = a;
+    out[1] = g_C[set] * e[(p - 1 - cd) & mask];
+}
+
+static inline float hb_down(HxHb *hb, int set, float u0, float u1)
+{
+    int M = g_M[set], mask = g_mask[set];
+    hb->hist[hb->pos & mask] = u0;
+    hb->hist2[hb->pos & mask] = u1;
+    hb->pos++;
+    int p = hb->pos;
+    float y = 0.0f;
+    for (int j = 0; j < M; ++j)
+        y += g_E[set][j] * hb->hist[(p - 1 - j) & mask];
+    for (int j = 0; j < M; ++j)
+        y += g_O[set][j] * hb->hist2[(p - 2 - j) & mask];
+    return 0.5f * y;
+}
+
+/* ---- biquads ------------------------------------------------------------ */
+
+static double clampd(double x, double lo, double hi)
+{
+    if (!(x == x)) return lo;
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+
+static void bq_norm(HxBqC *c, double b0, double b1, double b2,
+                    double a0, double a1, double a2)
+{
+    c->b0 = b0 / a0; c->b1 = b1 / a0; c->b2 = b2 / a0;
+    c->a1 = a1 / a0; c->a2 = a2 / a0;
+}
+
+static void bq_hp(HxBqC *c, double fc, double q, int fs)
+{
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double w0 = 2.0 * M_PI * f / fs;
+    double cs = cos(w0), sn = sin(w0);
+    double alpha = sn / (2.0 * q);
+    bq_norm(c, (1 + cs) * 0.5, -(1 + cs), (1 + cs) * 0.5,
+            1 + alpha, -2 * cs, 1 - alpha);
+}
+
+/* Constant unity peak-gain 2nd-order allpass. */
+static void bq_allpass(HxBqC *c, double fc, double q, int fs)
+{
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double w0 = 2.0 * M_PI * f / fs;
+    double cs = cos(w0), sn = sin(w0);
+    double alpha = sn / (2.0 * q);
+    bq_norm(c, 1 - alpha, -2 * cs, 1 + alpha,
+            1 + alpha, -2 * cs, 1 - alpha);
+}
+
+static inline float bq_tick(const HxBqC *c, HxBqS *s, float x)
+{
+    double y = c->b0 * x + s->z1;
+    s->z1 = c->b1 * x - c->a1 * y + s->z2;
+    s->z2 = c->b2 * x - c->a2 * y;
+    return (float)y;
+}
+
+/* Delay line matching the oversampler's group delay. Integer latencies take
+ * the exact sample; fractional ones (4x = 54.5 frames) use an 8-tap Lanczos
+ * interpolator so the dry band is not rolled off in the top octave. */
+static inline float delay_tick(HxDelay *d, float x, const HxState *s)
+{
+    d->v[d->pos & 127] = x;
+    int pos = d->pos;
+    d->pos++;
+    int base = pos - s->lat_i;
+    if (s->lat_span == 1) return d->v[base & 127];
+    float y = 0.0f;
+    for (int k = 0; k < s->lat_span; ++k)
+        y += s->lat_w[k] * d->v[(base - 4 + k) & 127];
+    return y;
+}
+
+static double sinc_d(double x)
+{
+    if (fabs(x) < 1e-12) return 1.0;
+    double px = M_PI * x;
+    return sin(px) / px;
+}
+
+static void prepare_delay(HxState *s)
+{
+    double lat = s->dry_lat;
+    int i = (int)floor(lat);
+    double f = lat - (double)i;
+    s->lat_i = i;
+    if (f < 1e-9) {
+        s->lat_span = 1;
+        s->lat_w[0] = 1.0f;
+        return;
+    }
+    double w[8], sum = 0.0;
+    for (int k = 0; k < 8; ++k) {
+        double t = (double)(k - 4) + f; /* -4..3 offset from the integer base */
+        w[k] = sinc_d(t) * sinc_d(t / 4.0);
+        sum += w[k];
+    }
+    s->lat_span = 8;
+    for (int k = 0; k < 8; ++k) s->lat_w[k] = (float)(w[k] / (sum + 1e-30));
+}
+
+/* Asymmetric waveshaper, derivative at h=0 normalized to 1. */
+static inline float shape_norm(float h, float drive, float tanh_bias, float denom)
+{
+    return (tanhf(drive * h + tanh_bias) - tanh_bias) / denom;
+}
+
+/* Run the normalized asymmetric shaper at 1x/2x/4x through the halfband
+ * cascade. Returns the base-rate sample delayed by the cascade's latency. */
+static float shape_os(HxCh *c, float h, int stages, float drive,
+                      float tanh_bias, float denom)
+{
+    float bufA[8], bufB[8];
+    float *src = bufA, *dst = bufB;
+    int n = 1;
+    src[0] = h;
+    for (int st = 0; st < stages; ++st) {
+        int set = st == 0 ? HX_K_LONG : HX_K_SHORT;
+        for (int i = 0; i < n; ++i) hb_up(&c->up[st], set, src[i], dst + 2 * i);
+        float *t = src; src = dst; dst = t;
+        n *= 2;
+    }
+    for (int i = 0; i < n; ++i)
+        src[i] = shape_norm(src[i], drive, tanh_bias, denom);
+    for (int st = stages - 1; st >= 0; --st) {
+        int set = st == 0 ? HX_K_LONG : HX_K_SHORT;
+        int np = n / 2;
+        for (int i = 0; i < np; ++i)
+            dst[i] = hb_down(&c->dn[st], set, src[2 * i], src[2 * i + 1]);
+        float *t = src; src = dst; dst = t;
+        n = np;
+    }
+    return src[0];
+}
+
+/* ---- lifecycle ---------------------------------------------------------- */
+
+double hx_os_latency(int os)
+{
+    int k = 0;
+    while ((1 << k) < os) k++;
+    double lat = 0.0;
+    for (int i = 0; i < k; ++i) {
+        double d = i == 0 ? 23.5 : 7.5; /* long stage next to base rate */
+        lat += 2.0 * d / (double)(1 << i);
+    }
+    return lat;
+}
+
+/* Phase (radians) of a biquad at z = e^{jw}. */
+static double bq_phase(const HxBqC *c, double w)
+{
+    double c1 = cos(w), s1 = sin(w), c2 = cos(2 * w), s2 = sin(2 * w);
+    double nre = c->b0 + c->b1 * c1 + c->b2 * c2;
+    double nim = -(c->b1 * s1 + c->b2 * s2);
+    double dre = 1.0 + c->a1 * c1 + c->a2 * c2;
+    double dim = -(c->a1 * s1 + c->a2 * s2);
+    return atan2(nim, nre) - atan2(dim, dre);
+}
+
+/* Design the MIX2 allpass so the *whole* wet path (HPF + allpass) lands at
+ * 180 degrees at phase_hz, where dry + wet cancels for the famous mid dip.
+ * The HPF adds phase lead, so the allpass centre sits below phase_hz. */
+static void design_mix2_allpass(HxBqC *ap, const HxBqC *hpf, double target_hz,
+                                int fs)
+{
+    double f = clampd(target_hz, 10.0, 0.45 * fs);
+    double w = 2.0 * M_PI * f / (double)fs;
+    double ph_hp = bq_phase(hpf, w);
+    /* unwrap the HPF phase into (-pi, pi] */
+    while (ph_hp > M_PI) ph_hp -= 2.0 * M_PI;
+    while (ph_hp <= -M_PI) ph_hp += 2.0 * M_PI;
+    double want = -M_PI - ph_hp; /* allpass phase needed at the target */
+    if (want < -2.0 * M_PI + 0.05) want = -2.0 * M_PI + 0.05;
+    double lo = f * 0.05, hi = f * 4.0;
+    double fmax = 0.45 * fs;
+    if (hi > fmax) hi = fmax;
+    if (lo < 10.0) lo = 10.0;
+    HxBqC t;
+    for (int i = 0; i < 48; ++i) {
+        double mid = sqrt(lo * hi);
+        bq_allpass(&t, mid, 0.7071067811865476, fs);
+        double ph = bq_phase(&t, w);
+        if (ph > want) hi = mid; /* too little lag -> lower centre */
+        else lo = mid;
+    }
+    bq_allpass(ap, sqrt(lo * hi), 0.7071067811865476, fs);
+}
+
+static void design_filters(HxState *s, const HxPreset *p)
+{
+    bq_hp(&s->hpf_tgt, (double)p->hp_hz, 0.7071067811865476, s->fs);
+    design_mix2_allpass(&s->ap_tgt, &s->hpf_tgt, (double)p->phase_hz, s->fs);
+}
+
+static void reset_os_state(HxState *s)
+{
+    for (int c = 0; c < HX_MAX_CH; ++c) {
+        memset(s->c[c].up, 0, sizeof(s->c[c].up));
+        memset(s->c[c].dn, 0, sizeof(s->c[c].dn));
+    }
+}
+
+void hx_apply(HxState *s, const HxPreset *in)
+{
+    HxPreset p = *in;
+    hx_preset_clamp(&p);
+    int changed_os = s->rt_ready &&
+        (p.oversample != s->cur.oversample || p.hp_hz != s->cur.hp_hz ||
+         p.phase_hz != s->cur.phase_hz);
+    s->cur = p;
+    s->tgt = p;
+    int k = 0;
+    while ((1 << k) < p.oversample) k++;
+    s->os_stages = k;
+    s->dry_lat = hx_os_latency(1 << k);
+    prepare_delay(s);
+    design_filters(s, &p);
+    s->hpf_c = s->hpf_tgt;
+    s->ap_c = s->ap_tgt;
+    if (changed_os) {
+        /* avoid stale halfband history when the rate topology changes */
+        reset_os_state(s);
+    }
+    s->rt_ready = 1;
+    s->rt_active = 0;
+}
+
+void hx_apply_rt(HxState *s, const HxPreset *in)
+{
+    HxPreset p = *in;
+    hx_preset_clamp(&p);
+    if (!s->rt_ready) { hx_apply(s, &p); return; }
+    s->tgt = p;
+    s->rt_active = 1;
+}
+
+static void blend_preset(HxPreset *d, const HxPreset *t, float a)
+{
+#define BL(f) d->f = d->f + (t->f - d->f) * a
+    BL(input_db);
+    BL(ax_mix);
+    BL(output_db);
+    BL(noise);
+#undef BL
+}
+
+static int preset_converged(const HxPreset *d, const HxPreset *t)
+{
+    return fabsf(d->input_db - t->input_db) < 1e-4f &&
+           fabsf(d->ax_mix - t->ax_mix) < 1e-4f &&
+           fabsf(d->output_db - t->output_db) < 1e-4f &&
+           fabsf(d->noise - t->noise) < 1e-4f;
+}
+
+static void control_update(HxState *s)
+{
+    const HxPreset *t = &s->tgt;
+    const HxPreset *c = &s->cur;
+    int topo = t->mode != c->mode || t->mains_hz != c->mains_hz ||
+               t->oversample != c->oversample ||
+               t->hp_hz != c->hp_hz || t->phase_hz != c->phase_hz ||
+               t->drive_db != c->drive_db || t->bias != c->bias ||
+               t->thresh_db != c->thresh_db;
+    if (topo) { hx_apply(s, t); return; }
+
+    float a = (float)(1.0 - exp(-HX_CTRL / (0.010 * (double)s->fs)));
+    blend_preset(&s->cur, &s->tgt, a);
+    s->cur.meter = s->tgt.meter;
+    if (preset_converged(&s->cur, &s->tgt)) {
+        s->cur = s->tgt;
+        s->rt_active = 0;
+    }
+}
+
+int hx_init(HxState *s, int fs, int ch)
+{
+    build_kernels();
+    memset(s, 0, sizeof(*s));
+    s->fs = fs > 0 ? fs : 48000;
+    s->ch = ch == 1 ? 1 : 2;
+    HxPreset def;
+    hx_preset_default(&def);
+    hx_apply(s, &def);
+    /* distinct deterministic noise seeds per channel */
+    s->c[0].rng = 0x9e3779b9u;
+    s->c[1].rng = 0x85ebca6bu;
+    /* first hx_apply_rt after init applies instantly (CLI-equivalent) */
+    s->rt_ready = 0;
+    s->rt_active = 0;
+    return 0;
+}
+
+/* ---- processing --------------------------------------------------------- */
+
+static inline float next_white(HxCh *c)
+{
+    uint32_t x = c->rng;
+    x ^= x << 13; x ^= x >> 17; x ^= x << 5;
+    c->rng = x;
+    return (float)((int32_t)x) * (1.0f / 2147483648.0f);
+}
+
+static inline float dc_block(double *x1, double *y1, float x, float R)
+{
+    float y = x - (float)*x1 + R * (float)*y1;
+    *x1 = x;
+    *y1 = y;
+    return y;
+}
+
+static void process_chunk(HxState *s, float *buf, int frames,
+                          double *in_sq, double *out_sq, double *ax_sq,
+                          float *in_pk, float *out_pk, float *ax_pk)
+{
+    const HxPreset *p = &s->cur;
+    const int ch = s->ch;
+    const int stages = s->os_stages;
+    const float in_gain = powf(10.0f, p->input_db / 20.0f);
+    const float out_gain = powf(10.0f, p->output_db / 20.0f);
+    const float mix = p->ax_mix * 0.1f;
+    const float noise_amp = (p->noise / 10.0f) * HX_NOISE_WHITE;
+    const float drive = powf(10.0f, p->drive_db / 20.0f);
+    const float tanh_bias = tanhf(p->bias);
+    const float sech2 = 1.0f - tanh_bias * tanh_bias;
+    const float denom = drive * sech2 > 1e-6f ? drive * sech2 : 1e-6f;
+    const float bp_tanh_bias = tanhf(0.2f);
+    const float bp_denom = 1.5f * (1.0f - bp_tanh_bias * bp_tanh_bias);
+    const float th_lin = powf(10.0f, p->thresh_db / 20.0f);
+    const float hi_lin = th_lin * powf(10.0f, HX_GATE_RANGE_DB / 20.0f);
+    const float th_span = hi_lin - th_lin > 1e-12f ? hi_lin - th_lin : 1e-12f;
+    const float dc_R = 1.0f - (float)(2.0 * M_PI * 20.0 / (double)s->fs);
+    const float env_att = (float)exp(-1.0 / (0.0008 * (double)s->fs));
+    const float env_rel = (float)exp(-1.0 / (0.120 * (double)s->fs));
+    const double hum_w = p->mains_hz == 50 || p->mains_hz == 60
+        ? 2.0 * M_PI * (double)p->mains_hz / (double)s->fs : 0.0;
+
+    for (int n = 0; n < frames; ++n) {
+        for (int c = 0; c < ch; ++c) {
+            HxCh *cs = &s->c[c];
+            float *px = &buf[(size_t)n * ch + c];
+            float raw = *px;
+            if (!isfinite(raw)) raw = 0.0f;
+            float x = raw * in_gain;
+
+            /* exciter band + envelope/gate */
+            float h = bq_tick(&s->hpf_c, &cs->hpf, x);
+            float a = fabsf(h);
+            cs->gate_env = a > cs->gate_env ? a + env_att * (cs->gate_env - a)
+                                            : a + env_rel * (cs->gate_env - a);
+            float g = (float)((cs->gate_env - th_lin) / th_span);
+            if (g < 0.0f) g = 0.0f; else if (g > 1.0f) g = 1.0f;
+            g = g * g * (3.0f - 2.0f * g);
+
+            /* nonlinear harmonic creator (oversampled, latency L) and its
+             * linear band reference delayed by the same L */
+            float f = shape_os(cs, h, stages, drive, tanh_bias, denom);
+            float h_d = delay_tick(&cs->h_dl, h, s);
+            float wet = h_d + g * (f - h_d);
+            wet = dc_block(&cs->dc_x1, &cs->dc_y1, wet, dc_R);
+            float wet_ap = bq_tick(&s->ap_c, &cs->ap, wet);
+
+            /* dry path, aligned to the oversampler */
+            float dry_d = delay_tick(&cs->dry_dl, x, s);
+
+            float y;
+            float ax_sig = 0.0f;
+            switch (p->mode) {
+            case HX_MODE_BP: {
+                /* hardware bypass: lightly coloured amplifier path */
+                float col = shape_norm(dry_d, 1.5f, bp_tanh_bias, bp_denom);
+                col = dry_d + HX_BP_DEPTH * (col - dry_d);
+                col = dc_block(&cs->bp_dc_x1, &cs->bp_dc_y1, col, dc_R);
+                y = col;
+                break;
+            }
+            case HX_MODE_MIX2: {
+                float g2 = mix * HX_MIX2_SCALE;
+                y = dry_d + g2 * wet_ap;
+                ax_sig = g2 * wet_ap;
+                break;
+            }
+            case HX_MODE_AX:
+                y = wet;
+                ax_sig = wet;
+                break;
+            case HX_MODE_MIX1:
+            default:
+                y = dry_d + mix * wet;
+                ax_sig = mix * wet;
+                break;
+            }
+
+            /* modeled analog hiss */
+            float nz = 0.0f;
+            if (noise_amp > 0.0f) {
+                float w = next_white(cs);
+                cs->noise_lp += HX_NOISE_LP * (w - cs->noise_lp);
+                nz = cs->noise_lp * noise_amp;
+            }
+            /* modeled power-supply hum */
+            float hum = 0.0f;
+            if (hum_w > 0.0) {
+                double ph = cs->hum_phase + (c ? 0.35 : 0.0);
+                hum = (float)(0.00050 * sin(ph) + 0.00018 * sin(2.0 * ph + 0.3)
+                              + 0.00008 * sin(3.0 * ph + 1.1));
+                cs->hum_phase += hum_w;
+                if (cs->hum_phase > 2.0 * M_PI) cs->hum_phase -= 2.0 * M_PI;
+            }
+
+            float out = (y + nz + hum) * out_gain;
+            if (!isfinite(out)) out = 0.0f;
+            *px = out;
+
+            /* metering */
+            double xd = (double)x, yd = (double)out, ad = (double)(ax_sig * out_gain);
+            in_sq[c] += xd * xd;
+            out_sq[c] += yd * yd;
+            ax_sq[c] += ad * ad;
+            float axa = fabsf((float)ad);
+            float ax_in = fabsf(x), ax_out = fabsf(out);
+            if (ax_in > in_pk[c]) in_pk[c] = ax_in;
+            if (ax_out > out_pk[c]) out_pk[c] = ax_out;
+            if (axa > ax_pk[c]) ax_pk[c] = axa;
+        }
+    }
+}
+
+void hx_process(HxState *s, float *buf, int frames)
+{
+    if (!s || !buf || frames <= 0) return;
+    double in_sq[HX_MAX_CH] = {0}, out_sq[HX_MAX_CH] = {0}, ax_sq[HX_MAX_CH] = {0};
+    float in_pk[HX_MAX_CH] = {0}, out_pk[HX_MAX_CH] = {0}, ax_pk[HX_MAX_CH] = {0};
+    int done = 0;
+    while (done < frames) {
+        int n = frames - done;
+        if (n > HX_CTRL) n = HX_CTRL;
+        if (s->rt_active) control_update(s);
+        process_chunk(s, buf + (size_t)done * s->ch, n,
+                      in_sq, out_sq, ax_sq, in_pk, out_pk, ax_pk);
+        done += n;
+    }
+    for (int c = 0; c < s->ch; ++c) {
+        double n = (double)frames;
+        s->in_level_db[c] = (float)(10.0 * log10(in_sq[c] / n + 1e-24));
+        s->out_level_db[c] = (float)(10.0 * log10(out_sq[c] / n + 1e-24));
+        s->ax_level_db[c] = (float)(10.0 * log10(ax_sq[c] / n + 1e-24));
+        s->in_peak_db[c] = (float)(20.0 * log10((double)in_pk[c] + 1e-12));
+        s->out_peak_db[c] = (float)(20.0 * log10((double)out_pk[c] + 1e-12));
+        s->ax_peak_db[c] = (float)(20.0 * log10((double)ax_pk[c] + 1e-12));
+    }
+}

@@ -1,0 +1,14 @@
+# huruexciter - 100% wet aux return (AX MIX ignored in AX mode)
+mode = ax
+meter = ax
+input = 0.00
+ax_mix = 10.00
+output = 0.00
+noise = 0.00
+mains = off
+hp = 800.0
+drive = 12.00
+bias = 0.350
+thresh = -42.0
+phase = 1250.0
+oversample = 4

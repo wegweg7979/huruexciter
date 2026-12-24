@@ -1,0 +1,14 @@
+# huruexciter - open top end for mixes (factory default balance)
+mode = mix1
+meter = out
+input = 0.00
+ax_mix = 7.87
+output = -2.50
+noise = 0.00
+mains = off
+hp = 800.0
+drive = 12.00
+bias = 0.350
+thresh = -42.0
+phase = 1250.0
+oversample = 4

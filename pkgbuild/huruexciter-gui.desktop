@@ -1,0 +1,11 @@
+[Desktop Entry]
+Type=Application
+Name=huruexciter
+GenericName=Aural Exciter
+Comment=Vintage-style aural exciter with VU meters, harmonic creator, analog noise/hum and PipeWire chain
+Exec=huruexciter-gui
+Icon=huruexciter-gui
+Terminal=false
+Categories=AudioVideo;Audio;
+StartupWMClass=huruexciter-gui
+Keywords=exciter;aural;aphex;harmonics;noise;hum;audio;

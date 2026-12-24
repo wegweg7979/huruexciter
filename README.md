@@ -1,0 +1,301 @@
+# huruexciter — Aphex-style aural exciter
+
+An exciter in the spirit of the Wikipedia *Exciter (effect)* / Aphex Aural
+Exciter: a high-passed exciter path generates low-order odd and even
+harmonics above a threshold, adds the high-pass filter's phase shift and is
+blended with the dry signal. Pure C DSP core + CLI + LADSPA plugin + PipeWire
+chain + a Qt6/QML window shaped like the vintage stereo hardware face (two VU
+meters, MODE / METER / INPUT / AX MIX / OUTPUT, analog mains + noise), drawn
+in the Omarchy theme used by the sibling plugins.
+
+This is a clean-room approximation of the circuit behaviour, not an Aphex or
+Waves product and not affiliated with either.
+
+```
+make
+make install                # huruexciter + huruexciter.so -> ~/.local, ctl + presets
+./huruexciter --list-modes
+./huruexciter --preset vocal in.wav out.wav
+./huruexciter --raw --rate 48000 --preset aux --mode ax < in.raw > out.raw
+./huruexciter --print-config --preset vintage --ax-mix 6.5
+./huruexciter --emit-conf --plugin "$HOME/.local/lib/ladspa/huruexciter.so" --target SINK
+huruexciter-ctl on          # PipeWire filter chain (restarts audio ~2 s)
+bin/gui-build               # build the window in the Qt image
+bin/gui-test                # ctest + offscreen render of the hardware face
+bash bin/exc-check          # numeric + CLI + LADSPA + private PipeWire + ctl checks
+```
+
+## What it does
+
+Signal path per channel, frame-major:
+
+```
+in * input gain
+  -> HPF (2nd-order Butterworth, hp_hz = 800 Hz)            = band h
+  -> peak envelope -> 12 dB threshold gate                  (dynamic excitement)
+  -> asymmetric tanh harmonic creator (drive/bias), oversampled 1/2/4x
+  -> linear h <-> nonlinear f crossfade by the gate
+  -> DC blocker
+  -> MIX2 allpass (solved so HPF + allpass land at 180 deg at phase_hz)
+  -> mode blend with dry (dry is delayed by the oversampler latency)
+  -> + modeled analog hiss / 50|60 Hz mains hum
+  -> * output gain
+```
+
+### Modes (MODE switch)
+
+| Mode | What it models | Output |
+| --- | --- | --- |
+| `BP` | Hardware bypass — not a pure bypass | Dry through a lightly colored amplifier path (0.42 % THD at 4 kHz, −0.03 dB level), no excitement |
+| `MIX1` | Clean parallel insert blend | `dry + mix * wet` where `mix = AX MIX / 10` |
+| `MIX2` | Original MIX phase-blend behavior | `dry + 0.45*mix * allpass(wet)`; mid dip at `phase_hz` (1250 Hz), treble boost above it |
+| `AX` | Aux send/return, 100 % wet | High-passed excited signal only; `AX MIX` is ignored (and the knob dims in the window) |
+
+`AX MIX` is functional in `MIX1`/`MIX2` only, matching the original's
+insert-vs-aux distinction. The LADSPA `Bypass` control port is a true
+sample-transparent bypass (0 differing samples), separate from `BP` mode.
+
+### Harmonic creator
+
+- **Above threshold**: asymmetric `tanh(drive*h + bias)` normalized to unity
+  small-signal slope, so it generates low-order odd **and** even harmonics
+  (measured at 4 kHz, 0.30 amplitude: H2 0.0300, H3 0.0174, THD 14.4 %).
+- **Below threshold**: the 12 dB gate crossfades to the linear band; a
+  −54 dBFS 4 kHz tone has THD 0.0000 % (noise/hum off).
+- **Dynamic**: peak envelope on the high-passed band (0.8 ms attack,
+  120 ms release), so louder/transient material gets more excitement.
+- **Oversampled** 1×/2×/4× (default 4×) with the halfband cascade from the
+  `hurusat` core: 9 kHz at 30 dB drive folds down to −9.9 dB relative at 1×
+  and −43.8 dB at 4×. Latency is 0 / 47 / 54.5 frames at 48 kHz.
+- **Phase**: the 2nd-order high-pass supplies the original's frequency-
+  dependent phase shift. `MIX2`'s allpass centre is solved numerically so
+  HPF + allpass reach 180° at `phase_hz`; measured −4.69 dB dip at 1250 Hz
+  for AX MIX 10, +2.46 dB at 4 kHz and +2.99 dB at 8 kHz. `MIX1` is +3.42 dB
+  at 1 kHz, +5.94 dB at 4 kHz and +5.98 dB at 8 kHz at AX MIX 10, leaving
+  100 Hz at −0.13 dB.
+
+### Model tuning (presets / CLI; fixed on the hardware face)
+
+The window exposes the hardware controls only. For sound design these
+optional preset keys are available (also saved and parsed):
+
+| Key | Range | Default | Meaning |
+| --- | --- | --- | --- |
+| `hp` | 200..6000 Hz | 800 | exciter high-pass corner |
+| `drive` | 0..30 dB | 12 | harmonic-creator drive |
+| `bias` | 0..0.8 | 0.35 | waveshaper asymmetry (even/odd balance) |
+| `thresh` | −60..0 dBFS | −42 | harmonic gate threshold |
+| `phase` | 400..4000 Hz | 1250 | MIX2 dip/phase centre |
+| `oversample` | 1, 2, 4 | 4 | harmonic-creator oversampling |
+
+### Analog panel
+
+- **NOISE** (0 = off .. 10 = `orig`): band-shaped white hiss, decorrelated
+  per channel and deterministic; at `orig` it measures −52.0 dBFS RMS on
+  silence. Off is exactly silent when no input/hum is present.
+- **MAINS** (`off` / `50` / `60`): power-supply hum with fundamental plus 2nd
+  and 3rd harmonics (fundamental amplitude 0.0005 ≈ −66 dBFS); `off` removes
+  it completely.
+- Noise and hum are added before the output gain, so `OUTPUT` scales them
+  like a real output stage.
+
+### VU meters and levels
+
+- Two stereo VU meters, scale −20..+3 VU, **0 VU = −18 dBFS** (18 dB
+  headroom), red zone +1..+3 VU, red clip LED at 0 dBFS peak.
+- **METER** selects `IN` (after input gain), `OUT` (after output gain, noise
+  and hum) or `AX` (the exciter signal actually added: `mix*wet` in MIX1,
+  `0.45*mix*allpass(wet)` in MIX2, `wet` in AX, 0 in BP), measured per
+  channel as RMS plus peak.
+- The plugin publishes levels, peaks and the log-spaced spectrum into the
+  shared mmap file every block; the window's audio thread does the same.
+
+## PipeWire chain (`huruexciter.so`, `huruexciter-ctl`)
+
+The LADSPA plugin (`src/huruexciter_ladspa.c`) is a stereo class
+`huruexciter_ax` (unique id 25001, MIT) with 2 audio in, 2 audio out and one
+`Bypass` control port. Everything else rides the shared mmap file:
+
+- the window (or any writer) writes the full `HxPreset` to
+  `$XDG_RUNTIME_DIR/huruexciter-<uid>.shared` (`$HURUEXCITER_SHARED`
+  overrides) under a seqlock;
+- the plugin snapshots it at the top of every `run()` and calls
+  `hx_apply_rt()` when the sequence changed — continuous gains/AX MIX/noise
+  blend over ~10 ms (measured max sample jump 0.0327 vs 0.0334 steady when
+  stepping output −9 dB; settles at −9.00 dB), topology changes apply on the
+  next block. No PipeWire restart;
+- plugin output is bit-identical to the standalone CLI on the same preset
+  (0 differing samples over 47 104 frames in `tools/hx_host_check`).
+
+`huruexciter-ctl on|off|use|unuse|retarget|bypass|latency|sources|sinks|input|output|status`
+works like the sibling ctls: `on` writes
+`~/.config/pipewire/pipewire.conf.d/90-huruexciter-sink.conf` from
+`huruexciter --emit-conf`, restarts PipeWire/pipewire-pulse/wireplumber
+(reset-failed first + 2.1 s cadence floor, verifies all three are active) and
+routes the default sink through the `huruexciter.sink` node; `off` removes the
+config and restores the hardware sink. `HURUEXCITER_CTL_DRYRUN=1` tests the
+script without touching the session.
+
+- `bypass` / `use`: true routing bypass without a restart (source mode mutes
+  the processed output instead).
+- `latency 256` / `latency auto`: pin/release the graph quantum live through
+  `pw-metadata` (`pw-metadata` ships in `pipewire-utils`; a missing binary is
+  named explicitly).
+- The emitted chain requests `node.latency = "256/48000"` (≈5.3 ms;
+  `$HURUEXCITER_LATENCY` frames at emit time, `0` disables). As in the
+  sibling projects this is a request, not a guarantee — the driver owns the
+  quantum; confirm with `pw-top`'s QUANT column or `keep quantum:<n>` in the
+  daemon's `PIPEWIRE_DEBUG=4` log.
+- `sources|sinks` list selectable devices; `input NAME` taps a mic or sink
+  monitor through the exciter (default `system` presents `huruexciter.sink`);
+  `output NAME` selects the playback sink. A `<sink>.monitor` name is
+  emitted as the native sink tap (`stream.capture.sink = true` +
+  `target.object = <sink>`, never the Pulse-layer `.monitor` name); a mic is
+  a plain `target.object`. Names are validated against the live list even in
+  a dry run. A selection made while the chain is **off** is recorded only.
+  Re-selecting the current device is a no-op.
+- While `huruexciter_ax` is a slot in the `hururack` rack, the rack owns
+  routing: the window pickers and refresh are disabled/dimmed with a
+  `slot N — in/out follow the chain (routing is set in hururack)` hint and
+  `huruexciter-ctl input|output|retarget` refuse without touching state,
+  config or the session (use `hururack-ctl input|output`); bare reads and
+  `status` still work. The chain/bypass buttons then drive the rack's chain.
+- While the chain is on, the standalone preview Play is refused; its own
+  ffmpeg → paplay path would otherwise process audio twice.
+
+## Window (`huruexciter-gui`)
+
+```bash
+bin/gui-build                 # builds in the Qt image (host has no Qt6 -devel)
+bin/gui-test                  # ctest + offscreen hardware-face render
+make install-gui              # huruexciter-gui -> ~/.local/bin, desktop entry + icon
+huruexciter-gui               # window; source defaults to generated pink noise
+huruexciter-gui --source song.wav --play
+```
+
+- **Hardware face** (`HardwarePanel.qml`): two VU meters (`VuMeter.qml`),
+  brand block with STEREO badge, `MODE` and `METER` rotary selectors
+  (`SelectorKnob.qml`), `INPUT` / `AX MIX` / `OUTPUT` knobs (`Knob.qml`),
+  and an `ANALOG` box with `MAINS` and `NOISE`. All colours/fonts come from
+  the live Omarchy `Theme` (same watcher/rounding plumbing as the siblings).
+  Knobs are grouped undo steps (`editStarted`/`editEnded`); AX MIX dims in
+  `BP`/`AX`.
+- **Header**: `huruexciter` wordmark, preset button (load/save `.exc`),
+  undo/redo, and current MODE / METER indicators.
+- **Footer**: PipeWire chain on/off, bypass (when on), rack hint, play/stop,
+  open file… (ffmpeg-decoded, looped), source name, live in/out levels,
+  status line, and the in/out device pickers + refresh (same Binding-based
+  picker fix as the other windows). While racked they are disabled/dimmed.
+- **Audio thread** (`ExcEngine`): reads the shared file, runs `hx_process`,
+  publishes levels/peaks/spectrum into the same file, and pipes f32 stereo to
+  `paplay --raw --latency-msec=80`. `HURUEXCITER_PLAYER=null` runs the thread
+  without an output device (tests); `HURUEXCITER_PLAYER=/path/script`
+  replaces the writer. Live preset edits apply through `hx_apply_rt()`.
+- **Presets** live in `presets/*.exc` or `~/.config/huruexciter/presets/`.
+  The window starts from `vocal` when present; `--demo --shot` seeds the
+  `vintage` preset and synthetic meter levels for an offscreen render.
+
+## Presets
+
+Plain `key = value` text files (`.exc`). Example:
+
+```
+# huruexciter - pushed 1970s unit: MIX2, hum, circuit hiss
+mode = mix2
+meter = out
+input = 1.50
+ax_mix = 8.50
+output = -3.00
+noise = 2.50
+mains = 50
+hp = 750.0
+drive = 14.50
+bias = 0.450
+thresh = -44.0
+phase = 1250.0
+oversample = 4
+```
+
+Bundled presets: `vocal`, `air` (factory default balance), `presence`
+(MIX2 dip), `vintage` (MIX2 + noise + 50 Hz hum), `bass` (420 Hz low-harmonic
+synthesis for small speakers), `aux` (100 % wet AX).
+
+CLI overrides start from the selected preset: `--mode`, `--meter`,
+`--input-db`, `--ax-mix`, `--output-db`, `--noise`, `--mains off|50|60`,
+`--hp`, `--drive`, `--bias`, `--thresh`, `--phase`, `--oversample`.
+
+## Verification
+
+`bin/exc-check` (C side, all passing) covers:
+
+- `tools/exc_harness`: 32 numeric checks — AX high-pass −36.3 dB at 100 Hz /
+  unity at 4 k and 12 k; AX ignores AX MIX (0 vs 10 bit-identical); MIX1
+  low-end flat/HF boost and AX MIX 0 = dry; MIX2 dip at phase_hz, recovery
+  above it and dip depth growing with mix; BP subtle THD; even+odd harmonics
+  above threshold and clean below; MIX1 harmonics in the mix; gain accuracy ±18
+  dB; oversampler latency centroids 0 / 47 / 54.5 and alias suppression
+  (−9.9 → −43.8 dB); hiss level/determinism/L-R decorrelation; 50/60
+  Hz hum lines and clean off; extreme settings finite (peak 306).
+- `tools/hx_smooth_check`: first `hx_apply_rt` equals `hx_apply` bit-for-bit;
+  live output-gain and AX MIX changes ramp without clicks and settle.
+- CLI checks: all presets parse; every override appears in `--print-config`;
+  raw render of the `aux` preset adds H2/H3 harmonics to a 4 kHz tone; ffmpeg
+  wav→wav round-trip; emit-conf monitor/mic/system/label shapes.
+- `tools/hx_host_check`: 21 checks — LADSPA descriptor id 25001,
+  `huruexciter_ax`, 5 ports; plugin output bit-identical to CLI; live shared-
+  file edit steps output by exactly −9.000 dB; bypass transparent and flag
+  published/cleared; per-channel in/out/ax levels+peaks and 96 spectrum bins
+  published; deactivate clears running.
+- `tools/shared_lifecycle_check`: 31 checks — create/default, reopen,
+  short-file extension, corrupt backup/reset, `create=0` untouched/missing.
+- `bin/chain-check`: private PipeWire host accepts the emitted config, maps
+  Bypass as control 0 and audio ports 0/1 in, 2/3 out.
+- `bin/ctl-check`: full `huruexciter-ctl` dry-run suite (on/off/use/unuse,
+  bypass/latency without restart, device listing/selection/validation,
+  monitor→native tap, source-mode mute, recorded-while-off, racked locks).
+
+`bin/gui-test` passes both Qt suites: model tests (defaults/clamping,
+undo/redo grouping, preset round-trip incl. tuning fields, shared round-trip,
+live engine with test noise and a WAV, chain/device dry-run, racked routing)
+and QML wiring tests (hardware face objects, clicking MODE/METER/MAINS,
+AX MIX dim in BP/AX, knob drag → shared file + single undo, demo VU meters
+binding to the selected meter source, device picker Binding refresh, racked
+pickers lock). It also writes `build/smoke.png`.
+
+## Notes / not doing yet
+
+- **Big Bottom** (the low-pass + compressor bass enhancer added to later
+  Aphex units) is not implemented; `bass.exc` uses the exciter path at a 420
+  Hz high-pass corner to synthesize low harmonics instead.
+- No external sidechain, mid/side split, linear-phase filters, band-split
+  multiband exciter, or analog component modeling beyond hiss/hum.
+- Plugin latency is the harmonic-creator oversampler's 0/47/54.5 frames
+  (1×/2×/4×); hosts/filter-chain do not compensate it. The ctl's
+  `node.latency` request is a graph-quantum setting, not plugin PDC.
+- Preset keys not on the face (`hp`, `drive`, `bias`, `thresh`, `phase`,
+  `oversample`) apply instantly when changed; only the five face controls
+  (plus meter selection) are exposed in the window.
+
+## Layout
+
+```
+src/huruexciter_dsp.{c,h}      exciter DSP core: HPF, oversampled harmonic
+                               creator, gate, DC blocker, MIX2 allpass,
+                               noise/hum, gain metering
+src/huruexciter_presets.c      preset defaults/clamp/parser/printer
+src/huruexciter_shared.{c,h}   GUI <-> plugin mmap struct + seqlock helpers
+src/huruexciter_ladspa.c       LADSPA plugin (id 25001, label huruexciter_ax)
+src/huruexciter_cli.c          offline renderer (ffmpeg) + --raw + --emit-conf
+src/gui/                       ExcModel, ExcEngine, Theme, Main/HardwarePanel/
+                               VuMeter/SelectorKnob/Knob QML
+src/ladspa_min.h               vendored 32-bit-safe LADSPA header
+tools/exc_harness.c            numeric checks
+tools/hx_smooth_check.c        live-change smoothing checks
+tools/hx_host_check.c          dlopen the .so, bit-identical/live edit/bypass
+tools/shared_lifecycle_check.c shared file lifecycle checks
+tests/gui_tests.cpp            model tests
+tests/qml_wiring_tests.cpp     real Main.qml mouse/knob/picker tests
+bin/                           huruexciter-ctl, exc-check, ctl-check,
+                               chain-check, gui-build, gui-test
+presets/*.exc                  bundled presets
+```

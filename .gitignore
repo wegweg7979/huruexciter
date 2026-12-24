@@ -1,0 +1,8 @@
+build/
+huruexciter
+huruexciter.so
+tools/exc_harness
+tools/hx_host_check
+tools/hx_smooth_check
+tools/shared_lifecycle_check
+*.o

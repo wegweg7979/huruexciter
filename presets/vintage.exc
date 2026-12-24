@@ -1,0 +1,14 @@
+# huruexciter - pushed 1970s unit: MIX2, hum, circuit hiss
+mode = mix2
+meter = out
+input = 1.50
+ax_mix = 8.50
+output = -3.00
+noise = 2.50
+mains = 50
+hp = 750.0
+drive = 14.50
+bias = 0.450
+thresh = -44.0
+phase = 1250.0
+oversample = 4

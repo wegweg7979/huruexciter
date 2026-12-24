@@ -1,0 +1,370 @@
+// Model tests: exciter parameters, undo/redo, presets, shared-file handoff,
+// meters, and the audio engine running against a null output
+// (HURUEXCITER_PLAYER=null).
+#include <QtTest>
+
+#include <QDir>
+#include <QFile>
+#include <QFileInfo>
+#include <QProcess>
+#include <QTemporaryDir>
+
+#include <cmath>
+
+#include "excmodel.h"
+#include "huruexciter_shared.h"
+
+class GuiTests : public QObject
+{
+    Q_OBJECT
+private slots:
+    void init();
+    void cleanup();
+
+    void defaultsAndClamping();
+    void undoRedo();
+    void editGrouping();
+    void presetRoundTrip();
+    void sharedRoundTrip();
+    void engineTestSource();
+    void engineFileSource();
+    void chainToggleDryRun();
+    void rackedLocksRouting();
+
+private:
+    QTemporaryDir *m_tmp = nullptr;
+};
+
+void GuiTests::init()
+{
+    m_tmp = new QTemporaryDir;
+    qputenv("XDG_CONFIG_HOME", (m_tmp->path() + "/config").toUtf8());
+    qputenv("XDG_RUNTIME_DIR", m_tmp->path().toUtf8());
+    qunsetenv("HURUEXCITER_SHARED");
+    qputenv("HURUEXCITER_PLAYER", "null");
+}
+
+void GuiTests::cleanup()
+{
+    qunsetenv("HURUEXCITER_PLAYER");
+    delete m_tmp;
+    m_tmp = nullptr;
+}
+
+static HxPreset factoryPreset()
+{
+    HxPreset p;
+    hx_preset_default(&p);
+    return p;
+}
+
+void GuiTests::defaultsAndClamping()
+{
+    ExcModel exc;
+    exc.setRawPreset(factoryPreset());
+    QCOMPARE(exc.mode(), (int)HX_MODE_MIX1);
+    QCOMPARE(exc.modeName(), QStringLiteral("mix1"));
+    QCOMPARE(exc.meterMode(), (int)HX_METER_OUT);
+    QCOMPARE(exc.meterName(), QStringLiteral("out"));
+    QVERIFY(qAbs(exc.inputDb()) < 1e-6);
+    QVERIFY(qAbs(exc.axMix() - 7.87) < 1e-3);
+    QVERIFY(qAbs(exc.outputDb() + 2.5) < 1e-3);
+    QVERIFY(qAbs(exc.noise()) < 1e-6);
+    QCOMPARE(exc.mainsHz(), 0);
+
+    exc.setInputDb(99.0);
+    QCOMPARE(exc.rawPreset().input_db, 18.0f);
+    exc.setInputDb(-99.0);
+    QCOMPARE(exc.rawPreset().input_db, -18.0f);
+    exc.setAxMix(99.0);
+    QCOMPARE(exc.rawPreset().ax_mix, 10.0f);
+    exc.setAxMix(-5.0);
+    QCOMPARE(exc.rawPreset().ax_mix, 0.0f);
+    exc.setOutputDb(99.0);
+    QCOMPARE(exc.rawPreset().output_db, 18.0f);
+    exc.setOutputDb(-99.0);
+    QCOMPARE(exc.rawPreset().output_db, -18.0f);
+    exc.setNoise(99.0);
+    QCOMPARE(exc.rawPreset().noise, 10.0f);
+    exc.setNoise(-1.0);
+    QCOMPARE(exc.rawPreset().noise, 0.0f);
+    exc.setMode(3);
+    QCOMPARE(exc.mode(), (int)HX_MODE_AX);
+    exc.setMode(99);
+    QCOMPARE(exc.mode(), (int)HX_MODE_AX);
+    exc.setMeterMode(0);
+    QCOMPARE(exc.meterMode(), (int)HX_METER_IN);
+    exc.setMainsHz(50);
+    QCOMPARE(exc.mainsHz(), 50);
+    exc.setMainsHz(55);
+    QCOMPARE(exc.mainsHz(), 50);
+    exc.setMainsHz(60);
+    QCOMPARE(exc.mainsHz(), 60);
+}
+
+void GuiTests::undoRedo()
+{
+    ExcModel exc;
+    exc.setRawPreset(factoryPreset());
+    exc.setOutputDb(-6.0);
+    QVERIFY(exc.canUndo());
+    exc.setMode(HX_MODE_MIX2);
+    exc.undo();
+    QCOMPARE(exc.mode(), (int)HX_MODE_MIX1);
+    QVERIFY(qAbs(exc.outputDb() + 6.0) < 1e-3);
+    exc.undo();
+    QVERIFY(qAbs(exc.outputDb() + 2.5) < 1e-3);
+    QVERIFY(exc.canRedo());
+    exc.redo();
+    QVERIFY(qAbs(exc.outputDb() + 6.0) < 1e-3);
+    exc.redo();
+    QCOMPARE(exc.mode(), (int)HX_MODE_MIX2);
+    QVERIFY(!exc.canRedo());
+}
+
+void GuiTests::editGrouping()
+{
+    ExcModel exc;
+    exc.setRawPreset(factoryPreset());
+    exc.beginEdit();
+    exc.setInputDb(3.0);
+    exc.setInputDb(4.5);
+    exc.setAxMix(6.0);
+    exc.endEdit();
+    QVERIFY(qAbs(exc.inputDb() - 4.5) < 1e-3);
+    QVERIFY(qAbs(exc.axMix() - 6.0) < 1e-3);
+    exc.undo();
+    QVERIFY(qAbs(exc.inputDb()) < 1e-3);
+    QVERIFY(qAbs(exc.axMix() - 7.87) < 1e-3);
+    QVERIFY(!exc.canUndo());
+}
+
+void GuiTests::presetRoundTrip()
+{
+    ExcModel exc;
+    HxPreset p = factoryPreset();
+    p.mode = HX_MODE_MIX2;
+    p.input_db = -2.0f;
+    p.ax_mix = 6.25f;
+    p.output_db = -4.5f;
+    p.noise = 2.5f;
+    p.mains_hz = 50;
+    p.hp_hz = 900.0f;
+    p.drive_db = 15.0f;
+    p.bias = 0.45f;
+    p.thresh_db = -38.0f;
+    p.phase_hz = 1100.0f;
+    p.oversample = 2;
+    p.meter = HX_METER_AX;
+    exc.setRawPreset(p);
+
+    exc.savePreset("t1");
+    QVERIFY(exc.presets().contains(QStringLiteral("t1")));
+    exc.setRawPreset(factoryPreset());
+    exc.loadPreset("t1");
+    const HxPreset got = exc.rawPreset();
+    QCOMPARE(got.mode, (int)HX_MODE_MIX2);
+    QCOMPARE(got.meter, (int)HX_METER_AX);
+    QCOMPARE(got.mains_hz, 50);
+    QCOMPARE(got.oversample, 2);
+    QVERIFY(qAbs(got.input_db + 2.0f) < 1e-3);
+    QVERIFY(qAbs(got.ax_mix - 6.25f) < 1e-3);
+    QVERIFY(qAbs(got.output_db + 4.5f) < 1e-3);
+    QVERIFY(qAbs(got.noise - 2.5f) < 1e-3);
+    QVERIFY(qAbs(got.hp_hz - 900.0f) < 1e-2);
+    QVERIFY(qAbs(got.drive_db - 15.0f) < 1e-2);
+    QVERIFY(qAbs(got.bias - 0.45f) < 1e-3);
+    QVERIFY(qAbs(got.thresh_db + 38.0f) < 1e-2);
+    QVERIFY(qAbs(got.phase_hz - 1100.0f) < 1e-2);
+}
+
+void GuiTests::sharedRoundTrip()
+{
+    ExcModel exc;
+    HxPreset p = factoryPreset();
+    p.mode = HX_MODE_AX;
+    p.ax_mix = 4.0f;
+    p.noise = 3.0f;
+    p.mains_hz = 60;
+    exc.setRawPreset(p);
+    exc.setAxMix(5.5);
+    HxShared *sh = exc.shared();
+    QVERIFY(sh);
+    HxPreset got;
+    QVERIFY(hx_shared_read_params(sh, &got));
+    QCOMPARE(got.mode, (int)HX_MODE_AX);
+    QCOMPARE(got.mains_hz, 60);
+    QVERIFY(qAbs(got.ax_mix - 5.5f) < 1e-3);
+    QVERIFY(qAbs(got.noise - 3.0f) < 1e-3);
+}
+
+void GuiTests::engineTestSource()
+{
+    ExcModel exc;
+    HxPreset p = factoryPreset();
+    p.mode = HX_MODE_MIX1;
+    p.ax_mix = 6.0f;
+    exc.setRawPreset(p);
+    exc.play();
+    QVERIFY(exc.playing());
+    QTRY_VERIFY_WITH_TIMEOUT(exc.engineRunning(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(exc.levelInL() > -90.0 && exc.levelInR() > -90.0, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(exc.levelOutL() > -95.0 && exc.meterL() > -95.0, 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(exc.levelAxL() > -115.0, 3000);
+    // the engine reads params live: change output gain and it keeps running
+    exc.setOutputDb(-12.0);
+    QTest::qWait(150);
+    QVERIFY(exc.engineRunning());
+    exc.stop();
+    QVERIFY(!exc.playing());
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.engineRunning(), 3000);
+}
+
+void GuiTests::engineFileSource()
+{
+    const QString raw = m_tmp->path() + "/in.raw";
+    const QString wav = m_tmp->path() + "/in.wav";
+    QFile f(raw);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    for (int i = 0; i < 48000; ++i) {
+        const float v = 0.2f * sinf(2.0f * 3.14159265f * 1000.0f * i / 48000.0f);
+        f.write(reinterpret_cast<const char *>(&v), sizeof(v));
+        f.write(reinterpret_cast<const char *>(&v), sizeof(v));
+    }
+    f.close();
+    QCOMPARE(QProcess::execute("ffmpeg", {"-v", "error", "-y", "-f", "f32le", "-ar", "48000",
+                                          "-ac", "2", "-i", raw, "-c:a", "pcm_s16le", wav}), 0);
+
+    ExcModel exc;
+    exc.setSourceFile(wav);
+    QCOMPARE(exc.sourceLabel(), QStringLiteral("in.wav"));
+    exc.play();
+    QTRY_VERIFY_WITH_TIMEOUT(exc.engineRunning(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(exc.levelInL() > -40.0, 4000);
+    QVERIFY(exc.levelOutL() > -60.0);
+    exc.stop();
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.engineRunning(), 3000);
+}
+
+void GuiTests::chainToggleDryRun()
+{
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin";
+    QVERIFY(QDir().mkpath(bin));
+    const QString ctl = bin + "/huruexciter-ctl";
+    QFile s(ctl);
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    s.write("#!/bin/sh\n"
+            "conf=\"$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-huruexciter-sink.conf\"\n"
+            "case \"$1\" in\n"
+            "  status) byp=no; [ -f \"$(dirname \"$conf\")/bypassed.marker\" ] && byp=yes; inp=system; [ -f \"$(dirname \"$conf\")/input.marker\" ] && inp=$(cat \"$(dirname \"$conf\")/input.marker\"); if [ -f \"$conf\" ]; then echo \"conf:     $conf\"; else echo \"conf:     (none)\"; fi; echo \"target:   dryrun.sink\"; echo \"input:    $inp\"; echo \"bypassed: $byp\" ;;\n"
+            "  on) mkdir -p \"$(dirname \"$conf\")\"; rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo x > \"$conf\"; echo \"huruexciter chain enabled\" ;;\n"
+            "  off) rm -f \"$conf\" \"$(dirname \"$conf\")/bypassed.marker\"; echo \"removed huruexciter config\" ;;\n"
+            "  bypass) mkdir -p \"$(dirname \"$conf\")\"; touch \"$(dirname \"$conf\")/bypassed.marker\"; echo \"bypassed: all streams go straight to hardware\" ;;\n"
+            "  use) rm -f \"$(dirname \"$conf\")/bypassed.marker\"; echo \"default sink -> huruexciter\" ;;\n"
+            "  sources) if [ -n \"${SRC_LIST:-}\" ] && [ -f \"$SRC_LIST\" ]; then cat \"$SRC_LIST\"; else printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n'; fi ;;\n"
+            "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+            "  input) mkdir -p \"$(dirname \"$conf\")\"; printf '%s' \"$2\" > \"$(dirname \"$conf\")/input.marker\"; echo \"input -> $2 (chain restarting)\" ;;\n"
+            "  output) echo \"output -> $2 (chain restarting)\" ;;\n"
+            "esac\n");
+    s.close();
+    s.setPermissions(QFileDevice::ReadOwner | QFileDevice::WriteOwner | QFileDevice::ExeOwner);
+    qputenv("PATH", (bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    ExcModel exc;
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.chainOn(), 2000);
+    QVERIFY(!exc.chainBusy());
+
+    exc.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(exc.chainOn() && !exc.chainBusy(), 3000);
+    exc.play();
+    QVERIFY(!exc.playing());
+    QVERIFY(exc.status().contains(QStringLiteral("chain is on")));
+
+    exc.toggleChainBypass();
+    QTRY_VERIFY_WITH_TIMEOUT(exc.chainBypassed() && exc.chainOn() && !exc.chainBusy(), 3000);
+    QVERIFY(exc.status().contains(QStringLiteral("bypassed: all streams")));
+    exc.toggleChainBypass();
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.chainBypassed() && !exc.chainBusy(), 3000);
+
+    QTRY_VERIFY_WITH_TIMEOUT(exc.inputLabels().size() >= 2 && exc.outputLabels().size() >= 1, 3000);
+    QCOMPARE(exc.input(), QStringLiteral("System audio (huruexciter.sink)"));
+    QCOMPARE(exc.inputIndex(), 0);
+    QCOMPARE(exc.inputRaw(), QStringLiteral("system"));
+    QTRY_VERIFY_WITH_TIMEOUT(exc.outputIndex() == 0, 3000);
+    QTRY_COMPARE_WITH_TIMEOUT(exc.output(), QStringLiteral("Dry-run Sink"), 3000);
+    exc.setInputIndex(1);
+    QCOMPARE(exc.input(), QStringLiteral("Built-in Microphone"));
+    QCOMPARE(exc.inputIndex(), 1);
+    QCOMPARE(exc.inputRaw(), QStringLiteral("alsa_input.pci.hw-mic"));
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.chainBusy(), 3000);
+    QVERIFY(exc.status().contains(QStringLiteral("input -> alsa_input.pci.hw-mic")));
+    const QString listFile = m_tmp->path() + "/sources.list";
+    QFile lf(listFile);
+    QVERIFY(lf.open(QIODevice::WriteOnly));
+    lf.write("alsa_output.pci.hw-speakers.monitor\tMonitor of Built-in Speakers\n");
+    lf.close();
+    qputenv("SRC_LIST", listFile.toUtf8());
+    exc.refreshDevices();
+    QTRY_VERIFY_WITH_TIMEOUT(
+        exc.inputLabels().contains(QStringLiteral("alsa_input.pci.hw-mic (not present)")), 3000);
+    QCOMPARE(exc.inputIndex(),
+             exc.inputLabels().indexOf(QStringLiteral("alsa_input.pci.hw-mic (not present)")));
+    qunsetenv("SRC_LIST");
+    exc.refreshDevices();
+    QTRY_VERIFY_WITH_TIMEOUT(exc.inputLabels().size() >= 2, 3000);
+    exc.setInputIndex(0);
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.chainBusy(), 3000);
+    QCOMPARE(exc.inputRaw(), QStringLiteral("system"));
+
+    exc.toggleChain();
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.chainOn() && !exc.chainBusy(), 3000);
+
+    qputenv("PATH", oldPath);
+}
+
+void GuiTests::rackedLocksRouting()
+{
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + "/bin";
+    QVERIFY(QDir().mkpath(bin));
+    auto writeStub = [&bin](const QString &name, const QString &body) {
+        QFile f(bin + "/" + name);
+        QVERIFY2(f.open(QIODevice::WriteOnly), qPrintable(name));
+        f.write(body.toLatin1());
+        f.close();
+        QVERIFY(QFile::setPermissions(bin + "/" + name,
+                                      QFileInfo(bin + "/" + name).permissions()
+                                          | QFileDevice::ExeOwner));
+    };
+    writeStub(QStringLiteral("hururack"),
+              "#!/bin/sh\nif [ \"$1\" = --slot-of ]; then echo 0; exit 0; fi\nexit 1\n");
+    writeStub(QStringLiteral("hururack-ctl"),
+              "#!/bin/sh\n"
+              "case \"$1\" in\n"
+              "  status) printf 'conf:     /tmp/90-hururack-sink.conf\\ntarget:   dryrun.sink\\ninput:    system\\nbypassed: no\\n' ;;\n"
+              "esac\n");
+    qputenv("PATH", (bin + ":" + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    ExcModel exc;
+    QTRY_VERIFY_WITH_TIMEOUT(exc.racked(), 3000);
+    QCOMPARE(exc.rackSlot(), 0);
+    QTRY_VERIFY_WITH_TIMEOUT(exc.chainOn(), 3000);
+
+    writeStub(QStringLiteral("hururack"), "#!/bin/sh\nexit 1\n");
+    writeStub(QStringLiteral("huruexciter-ctl"),
+              "#!/bin/sh\n"
+              "case \"$1\" in\n"
+              "  status) printf 'conf:     (none)\\ntarget:   dryrun.sink\\ninput:    system\\nbypassed: no\\n' ;;\n"
+              "  sources) printf 'alsa_input.pci.hw-mic\\tBuilt-in Microphone\\n' ;;\n"
+              "  sinks) printf 'dryrun.sink\\tDry-run Sink\\n' ;;\n"
+              "esac\n");
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.racked(), 5000);
+    QCOMPARE(exc.rackSlot(), -1);
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.chainOn(), 3000);
+
+    qputenv("PATH", oldPath);
+}
+
+QTEST_MAIN(GuiTests)
+#include "gui_tests.moc"

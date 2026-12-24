@@ -1,0 +1,547 @@
+#!/usr/bin/env bash
+# huruexciter-ctl - turn the huruexciter PipeWire filter chain on or off.
+#
+#   huruexciter-ctl on [--target NAME] [--input NAME|system] [--no-restart]
+#   huruexciter-ctl off
+#   huruexciter-ctl use | unuse         # route (or stop routing) the default sink
+#   huruexciter-ctl bypass              # true bypass without a restart (use = back in)
+#   huruexciter-ctl latency FRAMES|auto # pin/release the graph quantum live
+#   huruexciter-ctl sources|sinks       # list selectable input sources / output sinks
+#   huruexciter-ctl input [NAME|system] # show/select the chain input source
+#   huruexciter-ctl output [NAME]       # show/select the chain output sink (retarget)
+#   huruexciter-ctl retarget [--target NAME]
+#   huruexciter-ctl status
+#
+# sink mode: all audio played to the "huruexciter aural exciter" sink runs
+# through the exciter; preset edits from the window go through the shared state
+# file, so no restart is needed to turn a knob or change mode.
+#
+#
+# Input selection: "system" (the default) presents the huruexciter.sink virtual
+# sink. 'input NAME' instead taps one Pulse source (mic/line-in or a sink
+# monitor) through the chain to the output sink, leaving the default sink
+# alone. A sink monitor (NAME ending in .monitor) is emitted as the native
+# tap (target.object = the sink itself + stream.capture.sink = true): the
+# Pulse-layer "<sink>.monitor" node name only exists inside pipewire-pulse.
+# Input/output changes rewrite the config and restart PipeWire; bypass and
+# latency never restart. Device names are validated against the live list
+# (also in a dry run: listing is read-only), re-selecting the current device
+# is a no-op, and while the chain is off a selection is only recorded.
+# The chain requests a low quantum persistently via node.latency
+# ($HURUEXCITER_LATENCY frames at emit time).
+#
+# HURUEXCITER_CTL_DRYRUN=1 prints the session commands instead of running them.
+set -uo pipefail
+
+CONF_DIR="${XDG_CONFIG_HOME:-$HOME/.config}/pipewire/pipewire.conf.d"
+STATE_DIR="${XDG_STATE_HOME:-$HOME/.local/state}/huruexciter"
+CONF="$CONF_DIR/90-huruexciter-sink.conf"
+PLUGIN="$HOME/.local/lib/ladspa/huruexciter.so"
+BIN="$HOME/.local/bin/huruexciter"
+DRYRUN="${HURUEXCITER_CTL_DRYRUN:-0}"
+mkdir -p "$STATE_DIR"
+
+die() { echo "huruexciter-ctl: $*" >&2; exit 1; }
+need() { [ -x "$1" ] || die "missing $1 (run 'make install' first)"; }
+
+# While huruexciter_ax is a slot in the hururack rack, the rack owns this
+# plugin's routing: slot N is fed by slot N-1 and feeds slot N+1, so
+# huruexciter-ctl input|output|retarget must not rewrite it.
+# `hururack --slot-of huruexciter_ax` exits 0 with the slot number when
+# racked; anything else (absent, or the binary not installed) means
+# standalone and the lock stays off. A test may point HURUEXCITER_RACK_BIN
+# at a stub, mirroring speechfit's SPEECHFIT_RACK_BIN.
+rack_slot() {
+    local bin="${HURUEXCITER_RACK_BIN:-hururack}" out
+    command -v "$bin" >/dev/null 2>&1 || return 1
+    out=$("$bin" --slot-of huruexciter_ax 2>/dev/null) || return 1
+    case "$out" in *[!0-9-]*) return 1 ;; esac
+    [ -n "$out" ] || return 1
+    printf '%s' "$out"
+}
+refuse_if_racked() {
+    local slot
+    slot=$(rack_slot) || return 0
+    die "huruexciter is hururack slot $slot — in/out routing is set in hururack (use: hururack-ctl input|output)"
+}
+
+session_cmd() {
+    if [ "$DRYRUN" = 1 ]; then
+        echo "dry-run: $*"
+        return 0
+    fi
+    "$@"
+}
+
+# systemd rations starts per unit (StartLimitBurst=5 in 10 s, manual starts
+# included): flush the counter before every restart and keep a cadence floor.
+RESTART_UNITS="pipewire.service pipewire-pulse.service wireplumber.service"
+RESTART_GAP_MS=2100
+
+wait_for_restart_slot() {
+    local stamp="$STATE_DIR/restart.stamp" now last gap need
+    now=$(date +%s%N)
+    last=$(cat "$stamp" 2>/dev/null || echo 0)
+    case "$last" in ''|*[!0-9]*) last=0 ;; esac
+    if [ "$last" -gt 0 ]; then
+        gap=$(( (now - last) / 1000000 ))
+        if [ "$gap" -lt "$RESTART_GAP_MS" ]; then
+            need=$(( RESTART_GAP_MS - gap ))
+            echo "waiting ${need} ms: two changes closer than that are a start burst"
+            [ "$DRYRUN" = 1 ] || sleep "$(printf '%d.%03d' $((need / 1000)) $((need % 1000)))"
+        fi
+    fi
+    echo "$now" > "$stamp"
+}
+
+restart_pw() {
+    echo "restarting PipeWire (audio drops for ~2 s)"
+    if [ "$DRYRUN" = 1 ]; then
+        echo "dry-run: systemctl --user reset-failed $RESTART_UNITS"
+        wait_for_restart_slot
+        echo "dry-run: systemctl --user restart $RESTART_UNITS"
+        return 0
+    fi
+    systemctl --user reset-failed $RESTART_UNITS >/dev/null 2>&1 || true
+    wait_for_restart_slot
+    if ! systemctl --user restart $RESTART_UNITS; then
+        systemctl --user reset-failed $RESTART_UNITS >/dev/null 2>&1 || true
+        systemctl --user restart $RESTART_UNITS || die "PipeWire did not restart (rc $?); check: systemctl --user status pipewire"
+    fi
+    sleep 1.5
+    for u in $RESTART_UNITS; do
+        systemctl --user is-active --quiet "$u" || die "$u is not running after the restart, so sound will not come back on its own. Fix with: systemctl --user reset-failed $RESTART_UNITS && systemctl --user restart $RESTART_UNITS"
+    done
+}
+
+hw_sink_name() {
+    # A dry run must not read or write the live session's sink names: it tests
+    # the script, not this machine's audio.
+    if [ "$DRYRUN" = 1 ]; then
+        printf '%s' "${HURUEXCITER_CTL_TARGET:-dryrun.sink}"
+        return 0
+    fi
+    local n
+    n=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    case "$n" in huruexciter*) n="" ;; esac
+    if [ -z "$n" ]; then
+        n=$(pactl list short sinks 2>/dev/null | awk '$2 !~ /^huruexciter/ {print $2; exit}')
+    fi
+    printf '%s' "$n"
+}
+
+# Current chain input: "system" (the huruexciter.sink virtual sink, the default)
+# or a Pulse source node.name the capture stream taps.
+cur_input() {
+    local v
+    v=$(cat "$STATE_DIR/input" 2>/dev/null)
+    [ -n "$v" ] && printf '%s' "$v" || printf 'system'
+}
+
+# List selectable devices as "name<TAB>description" lines from pactl.
+# The chain's own nodes are excluded (tapping huruexciter.sink.monitor loops).
+list_devices() {
+    local kind="$1"
+    pactl list "$kind" 2>/dev/null | awk '
+        function emit() {
+            if (name != "" && name !~ /^(huruexciter|hururack)\./)
+                print name "\t" (desc != "" ? desc : name)
+            name = ""; desc = ""
+        }
+        /^(Source|Sink) #[0-9]/ { emit() }
+        match($0, /Name: /) { name = substr($0, RSTART + 6) }
+        match($0, /Description: /) { desc = substr($0, RSTART + 13) }
+        /^$/ { emit() }
+        END { emit() }
+    '
+}
+
+# Die unless $2 names a device of kind $1 ("sources"/"sinks") that pactl
+# currently lists. A dry run validates too — listing is read-only — so a
+# typo'd name is refused before anything is written or restarted; when the
+# listing is empty (no server, no pactl) there is nothing to check against
+# and the selection is taken on trust.
+validate_device() {
+    local kind="$1" name="$2" list
+    list=$(list_devices "$kind")
+    [ -n "$list" ] || return 0
+    printf '%s\n' "$list" | awk -F '\t' -v n="$name" '$1 == n { found = 1 } END { exit !found }' \
+        || die "no $kind entry named '$name' (see: huruexciter-ctl $kind)"
+}
+
+# Numeric id of the node named $1 from `wpctl status -n`, which prints one
+# line per node as "  <id>. <node.name> [vol: ...]" (a leading "* " marks the
+# default). wpctl is a client of the session manager, so this is the one
+# listing that exists on every WirePlumber install.
+status_node_id() {
+    wpctl status -n 2>/dev/null | awk -v want="$1" '
+        { line = $0
+          sub(/^[^0-9]*/, "", line)              # strip tree glyphs and the * marker
+          if (line !~ /^[0-9]+\. /) next
+          id = line; sub(/\..*/, "", id)
+          rest = line; sub(/^[0-9]+\. /, "", rest); sub(/[ \t].*/, "", rest)
+          if (rest == want) { print id; exit } }'
+}
+
+# Numeric PipeWire id of the huruexciter.playback node (source mode). Three
+# routes, because no single one is universally available: `wpctl inspect -n
+# NAME` (WirePlumber's -n is a status/nick flag, and Fedora's 0.5.19 rejects
+# it on inspect), the `wpctl status -n` listing, and pw-dump (from
+# pipewire-utils, which a minimal bootc image does not have at all — then
+# this route is not an option, not a failure).
+playback_id() {
+    local id
+    id=$(wpctl inspect -n huruexciter.playback 2>/dev/null | sed -n 's/^id \([0-9][0-9]*\),.*/\1/p' | head -n 1)
+    [ -n "$id" ] || id=$(status_node_id huruexciter.playback)
+    [ -n "$id" ] || id=$(pw-dump 2>/dev/null | awk '/"id":/ { v = $0; gsub(/[^0-9]/, "", v); id = v } /"node\.name": "huruexciter\.playback"/ { print id; exit }')
+    [ -n "$id" ] && printf '%s' "$id"
+    return 0
+}
+
+# Mute ($1=1) or unmute ($1=0) the processed output (source-mode bypass).
+mute_playback() {
+    local id
+    if [ "$DRYRUN" = 1 ]; then
+        session_cmd wpctl set-mute -n huruexciter.playback "$1"
+        return 0
+    fi
+    id=$(playback_id)
+    [ -n "$id" ] || die "huruexciter.playback node not found (is the chain installed in source mode?)"
+    wpctl set-mute "$id" "$1" >/dev/null || die "could not mute huruexciter.playback"
+}
+
+# Move every playing stream to sink id $1 (routing changes take effect on
+# already-playing audio, not just new streams).
+move_inputs_to() {
+    local id="$1"
+    [ -n "$id" ] || return 0
+    pactl list short sink-inputs 2>/dev/null | awk '{print $1}' | while read -r i; do
+        session_cmd pactl move-sink-input "$i" "$id" >/dev/null 2>&1 || true
+    done
+}
+
+write_conf() {
+    local target="$1" input="$2"
+    [ -n "$input" ] || input=$(cur_input)
+    mkdir -p "$CONF_DIR" || die "cannot create $CONF_DIR"
+    "$BIN" --emit-conf --plugin "$PLUGIN" --target "$target" --input "$input" > "$CONF" || die "could not write $CONF"
+    echo "$target" > "$STATE_DIR/target"
+    printf '%s\n' "$input" > "$STATE_DIR/input"
+    echo "wrote $CONF"
+}
+
+set_default_sink() {
+    if [ "$DRYRUN" = 1 ]; then
+        session_cmd wpctl set-default huruexciter.sink
+        return 0
+    fi
+    local id
+    id=$(pactl list short sinks 2>/dev/null | awk '$2 ~ /^huruexciter/ {print $1; exit}')
+    if [ -n "$id" ]; then
+        session_cmd wpctl set-default "$id" && echo "default sink -> huruexciter (id $id)"
+    else
+        echo "warning: huruexciter sink not found; audio not routed through it" >&2
+    fi
+    move_inputs_to "$id"
+}
+
+# wpctl set-default wants the numeric sink ID, not a node name; resolve it.
+sink_id_of() {
+    pactl list short sinks 2>/dev/null | awk -v n="$1" '$2 == n {print $1; exit}'
+}
+
+restore_default() {
+    local n id
+    if [ "$DRYRUN" = 1 ]; then
+        n=$(cat "$STATE_DIR/target" 2>/dev/null || printf '%s' "${HURUEXCITER_CTL_TARGET:-dryrun.sink}")
+        session_cmd wpctl set-default "$n" >/dev/null && echo "default sink -> $n"
+        return 0
+    fi
+    n=$(hw_sink_name)
+    [ -n "$n" ] || return 0
+    id=$(sink_id_of "$n")
+    if [ -n "$id" ]; then
+        wpctl set-default "$id" >/dev/null && echo "default sink -> $n (id $id)"
+        move_inputs_to "$id"
+    else
+        echo "warning: could not restore the default sink: '$n' is not in the graph" >&2
+    fi
+    if [ "$(cur_input)" != system ]; then
+        id=$(playback_id)
+        [ -n "$id" ] && wpctl set-mute "$id" 0 >/dev/null 2>&1 || true
+    fi
+}
+
+# True bypass: route the default sink and every playing stream straight to
+# hardware, leaving the installed chain idle but in place (no restart).
+# In source-input mode there is no routing of ours to undo, so bypass
+# mutes the processed output instead ('use' unmutes). Plugin-level bypass
+# (the EQ's own Bypass control, live from the window) is separate.
+bypass_cmd() {
+    if [ ! -f "$CONF" ]; then
+        echo "chain is not installed; audio already goes straight to the hardware sink"
+        return 0
+    fi
+    local target id
+    if [ "$(cur_input)" != system ]; then
+        mute_playback 1
+        echo "bypassed: processed output muted (source mode, input $(cur_input); no restart)"
+        return 0
+    fi
+    target=$(cat "$STATE_DIR/target" 2>/dev/null || hw_sink_name)
+    [ -n "$target" ] || die "no hardware sink recorded for the chain (run: huruexciter-ctl retarget)"
+    if [ "$DRYRUN" = 1 ]; then
+        session_cmd wpctl set-default "$target"
+        echo "bypassed: default sink -> $target (chain left installed, no restart)"
+        return 0
+    fi
+    id=$(sink_id_of "$target")
+    [ -n "$id" ] || die "hardware sink '$target' is not in the graph; not bypassing (streams would have nowhere to go)"
+    wpctl set-default "$id" >/dev/null && echo "default sink -> $target (id $id)"
+    move_inputs_to "$id"
+    echo "bypassed: all streams go straight to $target (no PipeWire restart)"
+}
+
+# Live quantum pin via the settings metadata (clock.force-quantum):
+# immediate, session-wide, cleared by a restart. The persistent per-chain
+# equivalent is the node.latency request in the emitted config.
+latency_cmd() {
+    local v="${1:-}" frames
+    case "$v" in
+        auto|off|default) frames=0 ;;
+        ''|*[!0-9]*) die "usage: huruexciter-ctl latency FRAMES|auto (e.g. latency 256)" ;;
+        *)
+            [ ${#v} -le 6 ] || die "latency $v out of range (auto, or 32..8192 frames)"
+            frames=$((10#$v))
+            if [ "$frames" -ne 0 ] && { [ "$frames" -lt 32 ] || [ "$frames" -gt 8192 ]; }; then
+                die "latency $v out of range (auto, or 32..8192 frames)"
+            fi
+            ;;
+    esac
+    # pw-metadata ships in pipewire-utils, which a minimal bootc image does not
+    # carry; saying so beats "is PipeWire running?" when it plainly is.
+    if [ "$DRYRUN" != 1 ] && ! command -v pw-metadata >/dev/null 2>&1; then
+        die "pw-metadata not found (package pipewire-utils) — no live quantum pin on this image; the persistent equivalent is HURUEXCITER_LATENCY=FRAMES at emit time"
+    fi
+    session_cmd pw-metadata -n settings 0 clock.force-quantum "$frames" \
+        || die "could not set clock.force-quantum (is PipeWire running?)"
+    if [ "$frames" -gt 0 ]; then
+        local fs="${HURUEXCITER_FS:-48000}" ms
+        case "$fs" in ''|*[!0-9]*) fs=48000 ;; esac
+        ms=$(awk -v f="$frames" -v r="$fs" 'BEGIN { printf "%.1f", f * 1000 / r }')
+        echo "graph quantum pinned to $frames frames (~${ms} ms at ${fs} Hz); 'latency auto' releases it"
+    else
+        echo "graph quantum released (auto) for this session; a PipeWire restart clears it too"
+    fi
+}
+
+# 1 when the chain is installed but bypassed (system: default is not
+# huruexciter.sink; source: processed output muted). Unknown reads as 0.
+is_bypassed() {
+    [ -f "$CONF" ] || { echo 0; return; }
+    if [ "$(cur_input)" != system ]; then
+        local id vol
+        id=$(playback_id)
+        [ -n "$id" ] || { echo 0; return; }
+        vol=$(wpctl get-volume "$id" 2>/dev/null)
+        case "$vol" in *MUTED*) echo 1 ;; *) echo 0 ;; esac
+        return
+    fi
+    local def
+    def=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    case "$def" in huruexciter*|'') echo 0 ;; *) echo 1 ;; esac
+}
+
+# After a restart applied a new config: system mode routes the default
+# sink through huruexciter.sink; source mode leaves routing alone unless the
+# default still references the now-absent virtual sink.
+route_after_apply() {
+    local input="${1:-$(cur_input)}"
+    if [ "$input" = system ]; then
+        set_default_sink
+        return
+    fi
+    local def
+    def=$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')
+    case "$def" in huruexciter*) restore_default ;; esac
+}
+
+# Apply the current state to a live chain: rewrite config, restart, re-route.
+# $1 optionally overrides the recorded input (the caller is changing it), so
+# the input state file is only written after a successful emit.
+apply_live() {
+    local input="${1:-$(cur_input)}" target
+    target=$(cat "$STATE_DIR/target" 2>/dev/null || hw_sink_name)
+    [ -n "$target" ] || die "no hardware sink recorded for the chain (run: huruexciter-ctl output NAME)"
+    write_conf "$target" "$input"
+    restart_pw
+    route_after_apply "$input"
+}
+
+cmd=${1:-status}; shift || true
+target_opt="" input_opt="" norestart=0
+args=()
+while [ $# -gt 0 ]; do
+    case "$1" in
+        --target) [ $# -ge 2 ] || die "--target needs a value"; target_opt="$2"; shift 2 ;;
+        --input) [ $# -ge 2 ] || die "--input needs a value"; input_opt="$2"; shift 2 ;;
+        --no-restart) norestart=1; shift ;;
+        -*) die "unknown option $1" ;;
+        *) args+=("$1"); shift ;;
+    esac
+done
+if [ ${#args[@]} -gt 0 ]; then
+    case "$cmd" in
+        input|output|latency) ;;
+        *) die "unknown argument ${args[0]}" ;;
+    esac
+fi
+
+case "$cmd" in
+on)
+    need "$BIN"; need "$PLUGIN"
+    target="$target_opt"
+    if [ -z "$target" ]; then
+        target=$(hw_sink_name)
+        [ -n "$target" ] || die "no hardware sink found to attach to"
+    fi
+    [ -n "$target_opt" ] && validate_device sinks "$target"
+    input="$input_opt"
+    [ -n "$input" ] || input=$(cur_input)
+    [ "$input" = system ] || validate_device sources "$input"
+    write_conf "$target" "$input"
+    if [ "$norestart" = 1 ]; then
+        echo "config installed; it takes effect when PipeWire next starts"
+        if [ "$input" = system ]; then
+            echo "afterwards route audio with: huruexciter-ctl use"
+        else
+            echo "source mode: the default sink is left alone; the chain taps $input"
+        fi
+        exit 0
+    fi
+    restart_pw
+    route_after_apply "$input"
+    if [ "$input" = system ]; then
+        echo "huruexciter chain enabled (target: $target)"
+    else
+        echo "huruexciter chain enabled (input: $input, output: $target)"
+    fi
+    ;;
+off)
+    rm -f "$CONF"
+    echo "removed huruexciter config"
+    restart_pw
+    # Source mode never owned the default sink, so it is left exactly as the
+    # user had it (the chain's nodes are gone with the config; the recorded
+    # input stays in state for the next 'on').
+    if [ "$(cur_input)" = system ]; then
+        restore_default
+    fi
+    ;;
+use)
+    if [ "$(cur_input)" != system ]; then
+        mute_playback 0
+        echo "chain output unmuted (source mode)"
+    else
+        if [ "$DRYRUN" != 1 ] && \
+           ! pactl list short sinks 2>/dev/null | awk '$2 ~ /^huruexciter/ {found=1} END {exit !found}'; then
+            die "huruexciter sink is not in the graph yet (restart PipeWire or log in again)"
+        fi
+        set_default_sink
+    fi
+    ;;
+unuse)
+    if [ "$(cur_input)" != system ]; then
+        mute_playback 1
+        echo "bypassed: chain output muted (source mode)"
+    else
+        restore_default
+    fi
+    ;;
+bypass)
+    bypass_cmd
+    ;;
+latency)
+    latency_cmd "${args[0]:-}"
+    ;;
+sources)
+    command -v pactl >/dev/null 2>&1 || die "pactl not found (needed to list sources)"
+    list_devices sources
+    ;;
+sinks)
+    command -v pactl >/dev/null 2>&1 || die "pactl not found (needed to list sinks)"
+    list_devices sinks
+    ;;
+input)
+    # Selecting (not merely showing) is locked while racked; a bare
+    # `input` stays a read.
+    [ -n "${args[0]:-}" ] && refuse_if_racked
+    sel="${args[0]:-}"
+    if [ -z "$sel" ]; then
+        printf '%s\n' "$(cur_input)"
+    else
+        [ "$sel" = system ] || validate_device sources "$sel"
+        if [ -f "$CONF" ]; then
+            if [ "$sel" = "$(cur_input)" ]; then
+                echo "input already $sel (no restart)"
+            else
+                echo "input -> $sel"
+                apply_live "$sel"
+            fi
+        else
+            mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+            printf '%s\n' "$sel" > "$STATE_DIR/input" || die "could not record input $sel"
+            echo "input recorded: $sel (enable the chain with: huruexciter-ctl on)"
+        fi
+    fi
+    ;;
+output|retarget)
+    # Selecting is locked while racked (a bare `output` stays a read;
+    # `retarget` always selects).
+    if [ "$cmd" = retarget ] || [ -n "${target_opt:-}" ] || [ -n "${args[0]:-}" ]; then
+        refuse_if_racked
+    fi
+    t="${target_opt:-${args[0]:-}}"
+    if [ -z "$t" ] && [ "$cmd" = output ]; then
+        # A bare `output` reports the recorded sink instead of selecting one.
+        echo "$(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
+    else
+        # retarget (bare, no argument) keeps its historical fallback: the sink
+        # PipeWire reports as the hardware output right now.
+        [ -n "$t" ] || t=$(hw_sink_name)
+        [ -n "$t" ] || die "no output sink found (see: huruexciter-ctl sinks)"
+        validate_device sinks "$t"
+        if [ ! -f "$CONF" ]; then
+            # Chain not installed: record the choice and install nothing.
+            # Writing the config here used to enable the chain (and restart
+            # PipeWire) behind the caller's back — the window's pickers stay
+            # usable while the chain is idle.
+            mkdir -p "$STATE_DIR" || die "cannot create $STATE_DIR"
+            printf '%s\n' "$t" > "$STATE_DIR/target" || die "could not record output $t"
+            echo "output recorded: $t (enable the chain with: huruexciter-ctl on)"
+        elif [ "$t" = "$(cat "$STATE_DIR/target" 2>/dev/null)" ]; then
+            echo "output already $t (no restart)"
+        else
+            write_conf "$t" "$(cur_input)"
+            restart_pw
+            route_after_apply "$(cur_input)"
+            echo "output -> $t"
+        fi
+    fi
+    ;;
+status)
+    echo "plugin:   $([ -f "$PLUGIN" ] && echo "$PLUGIN" || echo MISSING)"
+    echo "binary:   $([ -x "$BIN" ] && echo "$BIN" || echo MISSING)"
+    echo "conf:     $([ -f "$CONF" ] && echo "$CONF" || echo '(none)')"
+    echo "target:   $(cat "$STATE_DIR/target" 2>/dev/null || echo '(unset)')"
+    echo "input:    $(cur_input)"
+    echo "bypassed: $([ "$(is_bypassed)" = 1 ] && echo yes || echo no)"
+    echo "nodes:    $(pactl list short sinks 2>/dev/null | awk '$2 ~ /^huruexciter/ {printf "%s ", $2}')"
+    echo "default:  $(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')"
+    echo "routed:   $(case "$(wpctl inspect @DEFAULT_AUDIO_SINK@ 2>/dev/null | sed -n 's/.*node\.name = "\(.*\)"/\1/p')" in huruexciter*) echo yes ;; *) echo no ;; esac)"
+    ;;
+*)
+    sed -n '2,/^set -uo pipefail/p' "$0" | sed '$d' | sed 's/^# \{0,1\}//'
+    exit 2
+    ;;
+esac

@@ -1,0 +1,14 @@
+# huruexciter - MIX2 phase blend: mid dip with airy top
+mode = mix2
+meter = out
+input = 0.00
+ax_mix = 6.50
+output = -1.00
+noise = 0.00
+mains = off
+hp = 900.0
+drive = 13.00
+bias = 0.400
+thresh = -42.0
+phase = 1250.0
+oversample = 4

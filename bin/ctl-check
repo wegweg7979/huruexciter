@@ -1,0 +1,270 @@
+#!/bin/sh
+# bin/ctl-check - does huruexciter-ctl behave as documented, without touching the
+# live session? Everything runs with HURUEXCITER_CTL_DRYRUN=1 in a throwaway tree:
+# the config and state files are written for real, session commands printed.
+set -eu
+
+root=$(cd "$(dirname "$0")/.." && pwd)
+fail=0
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+
+export HOME="$tmp/home"
+export XDG_CONFIG_HOME="$tmp/config"
+export XDG_STATE_HOME="$tmp/state"
+export HURUEXCITER_CTL_DRYRUN=1
+export HURUEXCITER_CTL_TARGET=dryrun.sink
+mkdir -p "$HOME/.local/bin" "$HOME/.local/lib/ladspa"
+cp "$root/bin/huruexciter-ctl" "$HOME/.local/bin/huruexciter-ctl"
+cp "$root/huruexciter" "$HOME/.local/bin/huruexciter"
+cp "$root/huruexciter.so" "$HOME/.local/lib/ladspa/huruexciter.so"
+ctl="$HOME/.local/bin/huruexciter-ctl"
+conf="$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-huruexciter-sink.conf"
+
+ok()  { echo "PASS  $*"; }
+bad() { echo "FAIL  $*"; fail=1; }
+
+out=$("$ctl" on 2>&1) || bad "on failed: $out"
+echo "$out" | grep -q 'reset-failed pipewire.service' \
+    && ok "a restart flushes the systemd start-limit counter first" \
+    || bad "a restart does not reset-failed the units"
+[ -f "$conf" ] || bad "on wrote no config"
+if [ -f "$conf" ]; then
+    echo "$out" | grep -q 'restarting PipeWire' || bad "on did not restart the session"
+    [ "$(cat "$XDG_STATE_HOME/huruexciter/target")" = dryrun.sink ] || bad "on stored the wrong target"
+    grep -Eq 'node\.target[[:space:]]*=[[:space:]]*"dryrun\.sink"' "$conf" \
+        && ok "on attaches the chain to the hardware sink" \
+        || bad "on did not attach the chain to the target"
+    grep -q 'label  = huruexciter_ax' "$conf" && grep -q 'node.name        = "huruexciter.sink"' "$conf" \
+        && ok "the emitted config names the LADSPA class and chain node" \
+        || bad "emitted config is missing the class label or sink node"
+fi
+
+out=$("$ctl" use 2>&1) || bad "use failed: $out"
+echo "$out" | grep -q 'dry-run: wpctl set-default' \
+    && ok "use routes the default sink (dry-run)" \
+    || bad "use printed: $out"
+
+out=$("$ctl" unuse 2>&1) || bad "unuse failed: $out"
+echo "$out" | grep -q 'default sink -> dryrun.sink' \
+    && ok "unuse restores the hardware sink (dry-run)" \
+    || bad "unuse printed: $out"
+
+expect() { echo "$2" | grep -q -- "$1" && ok "$3" || bad "$3 (got: $2)"; }
+reject() { # reject <pattern> <text> <message>
+    echo "$2" | grep -q -- "$1" && bad "$3" || ok "$3"
+}
+
+# --- bypass / latency / device selection (chain is installed here) ---
+out=$("$ctl" bypass 2>&1) || bad "bypass failed: $out"
+expect 'bypassed:' "$out" "bypass reports the true-bypass state (dry-run)"
+echo "$out" | grep -q 'restarting PipeWire' && bad "bypass restarted PipeWire" || ok "bypass does not restart PipeWire"
+out=$("$ctl" latency 256 2>&1) || bad "latency failed: $out"
+expect 'clock.force-quantum 256' "$out" "latency pins the graph quantum live (dry-run)"
+if "$ctl" latency banana >/dev/null 2>&1; then bad "latency banana was accepted"; else ok "latency rejects a non-numeric value"; fi
+
+# The live path with a stub pw-metadata (nothing here touches the session):
+# pw-metadata is in pipewire-utils, which a minimal image may not have, so the
+# real command shape is asserted against a log instead of the session.
+mkdir -p "$tmp/fakebin"
+cat > "$tmp/fakebin/pw-metadata" <<'PWMETAEOF'
+#!/bin/sh
+echo "$*" >> "${PWMETA_LOG:-/dev/null}"
+PWMETAEOF
+chmod +x "$tmp/fakebin/pw-metadata"
+export PWMETA_LOG="$tmp/pwmeta.log"
+: > "$PWMETA_LOG"
+out=$(HURUEXCITER_CTL_DRYRUN=0 PATH="$tmp/fakebin:$PATH" "$ctl" latency 512 2>&1) || bad "live latency 512 failed: $out"
+expect 'settings 0 clock.force-quantum 512' "$(cat "$PWMETA_LOG")" "latency 512 runs pw-metadata with the frame value"
+expect 'pinned to 512 frames' "$out" "latency 512 reports the pinned quantum"
+out=$(HURUEXCITER_CTL_DRYRUN=0 PATH="$tmp/fakebin:$PATH" "$ctl" latency auto 2>&1) || bad "live latency auto failed: $out"
+expect 'settings 0 clock.force-quantum 0' "$(cat "$PWMETA_LOG")" "latency auto releases the pin (0)"
+
+# No pw-metadata anywhere: say so, do not blame PipeWire. PATH with only the
+# few tools the script needs to start up (the #! is /usr/bin/env bash).
+nolib="$tmp/nolib"
+mkdir -p "$nolib"
+for t in env bash dirname awk sed cat head grep mkdir rm printf date; do
+    p=$(command -v "$t" 2>/dev/null || true)
+    [ -n "$p" ] && ln -sf "$p" "$nolib/$t"
+done
+if out=$(HURUEXCITER_CTL_DRYRUN=0 PATH="$nolib" "$ctl" latency 256 2>&1); then
+    bad "latency reported success with no pw-metadata in PATH"
+else
+    expect 'pw-metadata not found' "$out" "latency names the missing pw-metadata instead of blaming PipeWire"
+    expect 'HURUEXCITER_LATENCY' "$out" "the latency error points at the emit-time request"
+fi
+
+# --- device selection: fake pactl on PATH for this section only ---
+mkdir -p "$tmp/fakebin"
+cat > "$tmp/fakebin/pactl" <<'PACTLEOF'
+#!/bin/sh
+case "$*" in
+"list sources") printf 'Source #1\n\tState: IDLE\n\tName: alsa_input.pci.hw-mic\n\tDescription: Built-in Microphone\n\nSource #2\n\tState: RUNNING\n\tName: alsa_output.pci.hw-speakers.monitor\n\tDescription: Monitor of Built-in Speakers\n\nSource #3\n\tName: huruexciter.sink.monitor\n\tDescription: huruexciter\n' ;;
+"list sinks") printf 'Sink #1\n\tState: RUNNING\n\tName: alsa_output.pci.hw-speakers\n\tDescription: Built-in Speakers\n\nSink #2\n\tName: huruexciter.sink\n\tDescription: huruexciter\n' ;;
+"list short sinks") printf '1\tdryrun.sink\tPipeWire\tfloat32le\n' ;;
+"list short sources") printf '1\talsa_input.pci.hw-mic\tPipeWire\n' ;;
+*) : ;;
+esac
+PACTLEOF
+chmod +x "$tmp/fakebin/pactl"
+old_path=$PATH
+export PATH="$tmp/fakebin:$PATH"
+out=$("$ctl" sources 2>&1) || bad "sources failed: $out"
+expect 'alsa_input.pci.hw-mic' "$out" "sources lists the microphone source"
+expect 'Built-in Microphone' "$out" "sources shows human descriptions"
+echo "$out" | grep -q 'huruexciter.sink.monitor' && bad "sources includes the chain's own monitor" || ok "sources excludes the chain's own nodes"
+out=$("$ctl" sinks 2>&1) || bad "sinks failed: $out"
+expect 'alsa_output.pci.hw-speakers' "$out" "sinks lists the hardware sink"
+echo "$out" | grep -q 'huruexciter.sink' && bad "sinks includes huruexciter.sink itself" || ok "sinks excludes huruexciter.sink"
+out=$("$ctl" input alsa_input.pci.hw-mic 2>&1) || bad "input switch failed: $out"
+expect 'target.object.*alsa_input.pci.hw-mic' "$(cat "$conf")" "input switch emits a capture target for the source"
+echo "$(cat "$conf")" | grep -q 'Audio/Sink' && bad "source mode still presents a virtual sink" || ok "source mode has no virtual sink"
+expect 'restarting PipeWire' "$out" "input switch restarts to apply (dry-run)"
+out=$("$ctl" use 2>&1) || bad "use in source mode failed: $out"
+expect 'set-mute -n huruexciter.playback 0' "$out" "use in source mode unmutes the chain output (dry-run)"
+out=$("$ctl" bypass 2>&1) || bad "bypass in source mode failed: $out"
+expect 'set-mute -n huruexciter.playback 1' "$out" "bypass in source mode mutes the chain output (dry-run)"
+echo "$out" | grep -q 'restarting PipeWire' && bad "source-mode bypass restarted PipeWire" || ok "source-mode bypass does not restart PipeWire"
+out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "output switch failed: $out"
+expect 'node.target  = "alsa_output.pci.hw-speakers"' "$(cat "$conf")" "output switch retargets playback in the emitted config"
+out=$("$ctl" input system 2>&1) || bad "input system failed: $out"
+expect 'name.*=.*"huruexciter.sink"' "$(cat "$conf")" "input system restores the virtual sink mode"
+
+# Re-selecting what is already selected is a no-op, not a 2 s PipeWire restart.
+out=$("$ctl" input system 2>&1) || bad "repeat input selection failed: $out"
+expect 'no restart' "$out" "re-selecting the current input reports a no-op"
+reject 'restarting PipeWire' "$out" "re-selecting the current input does not restart PipeWire"
+out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "repeat output selection failed: $out"
+expect 'no restart' "$out" "re-selecting the current output reports a no-op"
+reject 'restarting PipeWire' "$out" "re-selecting the current output does not restart PipeWire"
+
+# A name that is not in the live device list is refused (a dry run validates
+# too: the listing is read-only).
+if "$ctl" input alsa_input.nope >/dev/null 2>&1; then
+    bad "input accepted a source that pactl does not list"
+else
+    ok "input refuses a source that pactl does not list"
+fi
+if "$ctl" output alsa_output.nope >/dev/null 2>&1; then
+    bad "output accepted a sink that pactl does not list"
+else
+    ok "output refuses a sink that pactl does not list"
+fi
+
+# A sink monitor is a Pulse-layer name: the config must ask for the sink
+# itself (stream.capture.sink) instead of naming "<sink>.monitor", which only
+# pipewire-pulse synthesizes and the native graph cannot resolve.
+out=$("$ctl" input alsa_output.pci.hw-speakers.monitor 2>&1) || bad "monitor input failed: $out"
+expect 'stream.capture.sink = true' "$(cat "$conf")" "a sink monitor is emitted as the native sink tap"
+expect 'target.object    = "alsa_output.pci.hw-speakers"' "$(cat "$conf")" "the monitor tap targets the sink itself"
+reject 'target.object.*monitor' "$(cat "$conf")" "no .monitor node name is emitted as the capture target"
+expect 'restarting PipeWire' "$out" "monitor input switch restarts to apply (dry-run)"
+out=$("$ctl" input alsa_input.pci.hw-mic 2>&1) || bad "mic input after monitor failed: $out"
+reject 'stream.capture.sink' "$(cat "$conf")" "a mic keeps its plain target.object (no sink tap)"
+expect 'target.object    = "alsa_input.pci.hw-mic"' "$(cat "$conf")" "the mic is emitted as itself"
+
+# Source-mode bypass: the playback pin has no pw-dump (no pipewire-utils) and
+# wpctl 0.5.19 rejects `inspect -n`, so the node id must come from
+# `wpctl status -n`. A stub wpctl rejects the bad spelling and logs what it
+# was asked; DRYRUN=0 exercises the live resolution without any session call.
+cat > "$tmp/fakebin/wpctl" <<'WPCTLEOF'
+#!/bin/sh
+echo "$*" >> "${WPCTL_LOG:-/dev/null}"
+case "$*" in
+"inspect -n huruexciter.playback") echo "Error: Unknown option -n" >&2; exit 1 ;;
+"status -n") printf 'Audio\n  |-- Sinks:\n  |      60. dryrun.sink [vol: 1.00]\n  |\n  `-- Streams:\n         77. huruexciter.playback [vol: 1.00]\n' ;;
+*) exit 0 ;;
+esac
+WPCTLEOF
+chmod +x "$tmp/fakebin/wpctl"
+export WPCTL_LOG="$tmp/wpctl.log"
+: > "$WPCTL_LOG"
+out=$(HURUEXCITER_CTL_DRYRUN=0 "$ctl" bypass 2>&1) || bad "source-mode bypass failed: $out"
+expect 'bypassed: processed output muted' "$out" "source-mode bypass reports the muted output"
+expect 'set-mute 77 1' "$(cat "$WPCTL_LOG")" "source-mode bypass resolves huruexciter.playback through 'wpctl status -n' and mutes that id"
+reject 'Unknown option' "$out" "source-mode bypass does not depend on 'wpctl inspect -n'"
+rm -f "$tmp/fakebin/wpctl"
+
+# Turning the chain off while a *source* input is selected must not move the
+# user's default sink: the chain never owned it in that mode.
+out=$("$ctl" off 2>&1) || bad "off failed: $out"
+[ -f "$conf" ] && bad "off left the config behind"
+[ -f "$conf" ] || ok "off removes the config"
+reject 'default sink ->' "$out" "off in source mode leaves the user's default sink alone"
+expect 'restarting PipeWire' "$out" "off still restarts PipeWire (the config is gone)"
+
+# Device selection with the chain off records the choice and installs nothing:
+# writing the config here used to enable the chain (and restart PipeWire ~2 s)
+# behind the caller's back, which the window's pickers would have triggered
+# while the chain was idle.
+out=$("$ctl" output alsa_output.pci.hw-speakers 2>&1) || bad "output while off failed: $out"
+expect 'output recorded' "$out" "output while the chain is off is recorded, not applied"
+[ -f "$conf" ] && bad "output while the chain was off installed the chain" || ok "output while the chain is off does not install the chain"
+reject 'restarting PipeWire' "$out" "output while the chain is off does not restart PipeWire"
+out=$("$ctl" input system 2>&1) || bad "input while off failed: $out"
+expect 'input recorded' "$out" "input while the chain is off is recorded, not applied"
+[ -f "$conf" ] && bad "input while the chain was off installed the chain" || ok "input while the chain is off does not install the chain"
+export PATH="$old_path"
+
+# 'off' in system mode still restores the hardware sink: the chain owned the
+# default sink there.
+out=$("$ctl" on 2>&1) || bad "on (for the system-mode off check) failed: $out"
+expect 'node.name        = "huruexciter.sink"' "$(cat "$conf")" "the recorded input system brings back sink mode"
+out=$("$ctl" off 2>&1) || bad "off (system mode) failed: $out"
+expect 'default sink ->' "$out" "off in system mode restores the hardware sink"
+
+out=$("$ctl" on --no-restart 2>&1) || bad "on --no-restart failed: $out"
+echo "$out" | grep -q 'restarting PipeWire' && bad "--no-restart restarted the session"
+[ -f "$conf" ] && ok "--no-restart writes the config and leaves the session alone"
+
+if "$ctl" on --bogus >/dev/null 2>&1; then
+    bad "an unknown option was accepted"
+else
+    ok "an unknown option is rejected"
+fi
+
+out=$("$ctl" status 2>&1) || bad "status failed: $out"
+echo "$out" | grep -q 'plugin:   ' || bad "status missing plugin line"
+echo "$out" | grep -q 'target:   dryrun.sink' && ok "status reports state" || bad "status printed: $out"
+
+
+# --- racked lock: while huruexciter_ax is a hururack slot, input/output/retarget
+# refuse and touch nothing; reads and everything else stay as they are. A
+# stub hururack (HURUEXCITER_RACK_BIN) answering slot 3 is the rack; a stub
+# exiting 1 is the standalone case the sections above already ran.
+mkdir -p "$tmp/fakebin"
+cat > "$tmp/fakebin/hururack" <<'RACKEOF'
+#!/bin/sh
+if [ "$1" = --slot-of ] && [ "$2" = huruexciter_ax ]; then echo 3; exit 0; fi
+exit 1
+RACKEOF
+chmod +x "$tmp/fakebin/hururack"
+
+conf_before=$(cat "$conf" 2>/dev/null)
+state_before=$(cat "$XDG_STATE_HOME/huruexciter/target" 2>/dev/null; cat "$XDG_STATE_HOME/huruexciter/input" 2>/dev/null)
+if out=$(HURUEXCITER_RACK_BIN="$tmp/fakebin/hururack" "$ctl" input alsa_input.pci.hw-mic 2>&1); then
+    bad "racked input was accepted"
+else
+    expect 'hururack slot 3' "$out" "racked input refuses with the rack message"
+    expect 'hururack-ctl input' "$out" "racked input points at hururack-ctl"
+fi
+if out=$(HURUEXCITER_RACK_BIN="$tmp/fakebin/hururack" "$ctl" output alsa_output.pci.hw-speakers 2>&1); then
+    bad "racked output was accepted"
+else
+    expect 'hururack slot 3' "$out" "racked output refuses with the rack message"
+fi
+if "$ctl" retarget >/dev/null 2>&1; then
+    bad "racked retarget was accepted"
+else
+    ok "racked retarget refuses"
+fi
+[ "$(cat "$conf" 2>/dev/null)" = "$conf_before" ] && ok "racked refusals left the config untouched" || bad "racked refusals rewrote the config"
+[ "$(cat "$XDG_STATE_HOME/huruexciter/target" 2>/dev/null; cat "$XDG_STATE_HOME/huruexciter/input" 2>/dev/null)" = "$state_before" ] && ok "racked refusals left the state files untouched" || bad "racked refusals wrote state"
+out=$("$ctl" input 2>&1) && expect 'system' "$out" "a bare input read still works while racked" || bad "bare input read failed while racked: $out"
+out=$("$ctl" status 2>&1) || bad "status while racked failed: $out"
+out=$(HURUEXCITER_RACK_BIN=/nonexistent "$ctl" input system 2>&1) || bad "standalone input failed: $out"
+expect 'input already system (no restart)' "$out" "standalone input is unaffected by the lock"
+
+[ "$fail" = 0 ] && echo "all ctl checks passed"
+exit $fail

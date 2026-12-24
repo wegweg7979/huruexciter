@@ -1,0 +1,149 @@
+/* huruexciter_dsp.h - Aphex-style aural exciter DSP core (pure C).
+ *
+ * Models the Wikipedia "Exciter (effect)" / Aphex Aural Exciter principle:
+ * the input is split into a dry path and an exciter path. The exciter path
+ * is band-limited by a high-pass filter (the frequency-dependent phase shift
+ * of the original circuit), passed through an asymmetric harmonic creator
+ * below/above a threshold (low-order odd and even harmonics, dynamically
+ * more on louder/transient material) and then blended back:
+ *
+ *   BP    - hardware bypass: subtle amplifier coloration, no excitement
+ *   MIX1  - clean parallel blend      out = dry + mix * wet
+ *   MIX2  - phase-shifted blend       out = dry + mix * allpass(wet)
+ *   AX    - auxiliary send (100% wet, high-passed, AX MIX ignored)
+ *
+ * The analog panel add-ons are modeled too: hiss noise (off..orig) and
+ * power-supply hum (off / 50 / 60 Hz).
+ */
+#ifndef HURUEXCITER_DSP_H
+#define HURUEXCITER_DSP_H
+
+#include <stddef.h>
+#include <stdint.h>
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+#define HX_MAX_CH 2
+
+typedef enum {
+    HX_MODE_BP = 0,   /* hardware bypass (colored, not a true bypass) */
+    HX_MODE_MIX1,     /* clean parallel insert blend */
+    HX_MODE_MIX2,     /* original mix mode: phase-shifted blend */
+    HX_MODE_AX,       /* 100% wet aux send, ax_mix ignored */
+    HX_MODE_COUNT
+} HxMode;
+
+typedef enum {
+    HX_METER_IN = 0,
+    HX_METER_OUT,
+    HX_METER_AX,
+    HX_METER_COUNT
+} HxMeter;
+
+typedef struct {
+    int mode;            /* HxMode */
+    float input_db;      /* -18..+18 input gain */
+    float ax_mix;        /* 0..10 amount of excitement (MIX1/MIX2 only) */
+    float output_db;     /* -18..+18 output gain */
+    int meter;           /* HxMeter, window/display state only */
+    float noise;         /* 0..10 analog noise level (0 = off, 10 = orig) */
+    int mains_hz;        /* 0 = off, 50 or 60 Hz hum */
+
+    /* model tuning (fixed on the hardware; exposed for presets / CLI) */
+    float hp_hz;         /* exciter high-pass corner (200..6000 Hz) */
+    float drive_db;      /* harmonic-creator drive (0..30 dB) */
+    float bias;          /* waveshaper asymmetry (0..0.8) */
+    float thresh_db;     /* harmonic gate threshold (-60..0 dBFS) */
+    float phase_hz;      /* MIX2 allpass centre (400..4000 Hz) */
+    int oversample;      /* harmonic-creator oversampling: 1, 2 or 4 */
+} HxPreset;
+
+/* ---- biquads ------------------------------------------------------------ */
+
+typedef struct { double b0, b1, b2, a1, a2; } HxBqC;
+typedef struct { double z1, z2; } HxBqS;
+
+/* ---- halfband oversampler ---------------------------------------------- */
+
+#define HX_HB_M 64
+typedef struct {
+    float hist[HX_HB_M], hist2[HX_HB_M];
+    int pos;
+} HxHb;
+
+typedef struct {
+    float v[128];
+    int pos;
+} HxDelay;
+
+/* ---- per-channel state -------------------------------------------------- */
+
+typedef struct {
+    HxBqS hpf;
+    HxBqS ap;
+    double dc_x1, dc_y1;       /* wet DC blocker */
+    double bp_dc_x1, bp_dc_y1; /* BP coloration DC blocker */
+    double gate_env;           /* peak envelope of the high-passed band */
+    HxHb up[3], dn[3];         /* oversampled shaper */
+    HxDelay dry_dl;            /* dry delay line aligned to oversampler */
+    HxDelay h_dl;              /* linear band delay line */
+    uint32_t rng;              /* analog noise PRNG */
+    float noise_lp;            /* hiss colouring one-pole */
+    double hum_phase;          /* mains phase */
+} HxCh;
+
+typedef struct {
+    int fs, ch;
+    HxPreset cur, tgt;
+    int rt_ready, rt_active;
+
+    HxBqC hpf_c, ap_c;
+    HxBqC hpf_tgt, ap_tgt;
+    int os_stages;
+    double dry_lat;
+    /* delay-line alignment: integer samples + fractional weights */
+    int lat_i, lat_span;
+    float lat_w[8];
+
+    HxCh c[HX_MAX_CH];
+
+    /* last hx_process() call's metering (raw input after input gain, output,
+     * and the exciter signal added to the mix) – all dBFS per channel */
+    float in_level_db[HX_MAX_CH], out_level_db[HX_MAX_CH], ax_level_db[HX_MAX_CH];
+    float in_peak_db[HX_MAX_CH], out_peak_db[HX_MAX_CH], ax_peak_db[HX_MAX_CH];
+} HxState;
+
+/* ---- lifecycle ---------------------------------------------------------- */
+
+int  hx_init(HxState *s, int fs, int ch);
+void hx_apply(HxState *s, const HxPreset *p);
+/* Live change: continuous controls blend over ~10 ms, topology/model tuning
+ * applies instantly. The first apply after init matches hx_apply(). */
+void hx_apply_rt(HxState *s, const HxPreset *p);
+/* Process `frames` interleaved frames in place. */
+void hx_process(HxState *s, float *buf, int frames);
+
+/* Latency in base-rate frames the harmonic-creator oversampler adds. */
+double hx_os_latency(int os);
+
+/* ---- presets ------------------------------------------------------------ */
+
+void hx_preset_default(HxPreset *p);
+void hx_preset_clamp(HxPreset *p);
+const char *hx_mode_name(int mode);
+int  hx_mode_from_name(const char *name);
+const char *hx_meter_name(int meter);
+int  hx_meter_from_name(const char *name);
+/* Parse a key = value preset file. Returns 0, or -1 with err filled. */
+int  hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn);
+/* Look up ./presets/NAME.exc then $XDG_CONFIG_HOME/huruexciter/presets/NAME.exc */
+int  hx_preset_path(const char *name, char *buf, size_t n);
+int  hx_preset_save_file(const char *path, const HxPreset *p);
+void hx_preset_print(const HxPreset *p, void (*out)(const char *line, void *ud), void *ud);
+
+#ifdef __cplusplus
+}
+#endif
+#endif

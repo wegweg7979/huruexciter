@@ -1,0 +1,275 @@
+/* hx_host_check.c - loads huruexciter.so the way a LADSPA host does and
+ * proves the wrapper, not just the DSP:
+ *
+ *   1. descriptor: one class, id 25001, label huruexciter_ax, 5 ports
+ *   2. output bit-identical to the standalone CLI on the same preset
+ *   3. live preset edit through the shared mmap file takes effect
+ *   4. Bypass is sample-transparent and publishes the bypassed flag
+ *   5. meters: running/frames/per-channel in/out/ax levels+peaks/spectrum
+ *      move, deactivate clears the running flag
+ */
+#include "ladspa_min.h"
+#include "huruexciter_dsp.h"
+#include "huruexciter_shared.h"
+
+#include <dlfcn.h>
+#include <math.h>
+#include <stdio.h>
+#include <stdlib.h>
+#include <string.h>
+#include <unistd.h>
+
+typedef const LADSPA_Descriptor *(*LADSPA_Descriptor_Function)(unsigned long Index);
+
+#ifndef M_PI
+#define M_PI 3.14159265358979323846
+#endif
+
+#define BLOCK 512
+#define FS 48000
+
+static int failures = 0, checks = 0;
+#define CHECK(cond, ...) do { ++checks; if (!(cond)) { ++failures; \
+    fprintf(stderr, "FAIL %s:%d: ", __FILE__, __LINE__); \
+    fprintf(stderr, __VA_ARGS__); fprintf(stderr, "\n"); } \
+    else { printf("ok  "); printf(__VA_ARGS__); printf("\n"); } } while (0)
+
+typedef struct {
+    void *lib;
+    const LADSPA_Descriptor *desc;
+    LADSPA_Handle h;
+    LADSPA_Data inL[BLOCK], inR[BLOCK], outL[BLOCK], outR[BLOCK];
+    LADSPA_Data bypass;
+} Host;
+
+static int host_open(Host *h, const char *so)
+{
+    memset(h, 0, sizeof(*h));
+    h->lib = dlopen(so, RTLD_NOW);
+    if (!h->lib) { fprintf(stderr, "dlopen: %s\n", dlerror()); return -1; }
+    LADSPA_Descriptor_Function fn =
+        (LADSPA_Descriptor_Function)dlsym(h->lib, "ladspa_descriptor");
+    if (!fn) return -1;
+    for (unsigned long i = 0;; ++i) {
+        const LADSPA_Descriptor *d = fn(i);
+        if (!d) break;
+        if (d->UniqueID == 25001) { h->desc = d; break; }
+    }
+    if (!h->desc) { fprintf(stderr, "descriptor 25001 not found\n"); return -1; }
+    h->h = h->desc->instantiate(h->desc, FS);
+    if (!h->h) return -1;
+    h->desc->connect_port(h->h, 0, h->inL);
+    h->desc->connect_port(h->h, 1, h->inR);
+    h->desc->connect_port(h->h, 2, h->outL);
+    h->desc->connect_port(h->h, 3, h->outR);
+    h->desc->connect_port(h->h, 4, &h->bypass);
+    h->bypass = 0;
+    if (h->desc->activate) h->desc->activate(h->h);
+    return 0;
+}
+
+static void host_close(Host *h)
+{
+    if (h->desc && h->h) {
+        if (h->desc->deactivate) h->desc->deactivate(h->h);
+        if (h->desc->cleanup) h->desc->cleanup(h->h);
+    }
+    if (h->lib) dlclose(h->lib);
+    memset(h, 0, sizeof(*h));
+}
+
+static void host_block(Host *h, const float *in, float *out, int frames)
+{
+    for (int i = 0; i < frames; ++i) {
+        h->inL[i] = in[2 * i];
+        h->inR[i] = in[2 * i + 1];
+    }
+    h->desc->run(h->h, (unsigned long)frames);
+    for (int i = 0; i < frames; ++i) {
+        out[2 * i] = h->outL[i];
+        out[2 * i + 1] = h->outR[i];
+    }
+}
+
+static void gen_input(float *buf, int frames, unsigned seed)
+{
+    unsigned rng = seed;
+    for (int i = 0; i < frames; ++i) {
+        rng = rng * 1664525u + 1013904223u;
+        double noise = ((rng >> 8) * (1.0 / 16777216.0)) * 2.0 - 1.0;
+        double t = (double)i / FS;
+        buf[2 * i] = (float)(0.18 * sin(2.0 * M_PI * 220.0 * t) +
+                             0.10 * sin(2.0 * M_PI * 2700.0 * t) + 0.05 * noise);
+        buf[2 * i + 1] = (float)(0.18 * sin(2.0 * M_PI * 330.0 * t + 0.4) +
+                                 0.10 * sin(2.0 * M_PI * 3700.0 * t) - 0.05 * noise);
+    }
+}
+
+static double rms_db_range(const float *buf, int from, int to, int ch)
+{
+    double e = 0.0;
+    for (int i = from; i < to; ++i) {
+        double v = buf[2 * i + ch];
+        e += v * v;
+    }
+    e /= (double)(to - from);
+    return 10.0 * log10(e + 1e-30);
+}
+
+int main(int argc, char **argv)
+{
+    const char *so = argc > 1 ? argv[1] : "./huruexciter.so";
+    char dir[] = "/tmp/hxhostXXXXXX";
+    if (!mkdtemp(dir)) { perror("mkdtemp"); return 1; }
+    char path[512];
+    snprintf(path, sizeof(path), "%s/shared", dir);
+    setenv("HURUEXCITER_SHARED", path, 1);
+
+    /* ---- preset A: MIX2, 4x, noise + hum on ---- */
+    HxPreset a;
+    hx_preset_default(&a);
+    a.mode = HX_MODE_MIX2;
+    a.input_db = 1.5f;
+    a.ax_mix = 7.25f;
+    a.output_db = -2.0f;
+    a.noise = 2.0f;
+    a.mains_hz = 50;
+    a.hp_hz = 750.0f;
+    a.drive_db = 13.0f;
+    a.bias = 0.4f;
+    a.oversample = 4;
+
+    HxShared *sh = hx_shared_open(path, 1);
+    if (!sh) { fprintf(stderr, "cannot open shared file %s\n", path); return 1; }
+    hx_shared_write_params(sh, &a);
+
+    Host h;
+    if (host_open(&h, so) != 0) { fprintf(stderr, "host_open failed\n"); return 1; }
+
+    /* ---- 1. descriptor ---- */
+    CHECK(h.desc->UniqueID == 25001u, "unique id 25001");
+    CHECK(!strcmp(h.desc->Label, "huruexciter_ax"), "class label huruexciter_ax");
+    CHECK(h.desc->PortCount == 5, "5 ports");
+    CHECK(!strcmp(h.desc->PortNames[0], "Input L") &&
+          !strcmp(h.desc->PortNames[1], "Input R") &&
+          !strcmp(h.desc->PortNames[2], "Output L") &&
+          !strcmp(h.desc->PortNames[3], "Output R") &&
+          !strcmp(h.desc->PortNames[4], "Bypass"), "port names in order");
+
+    /* ---- 2. bit-identical to the CLI ---- */
+    const int N = 92 * BLOCK;
+    float *in = (float *)malloc(sizeof(float) * 2 * N);
+    float *out = (float *)malloc(sizeof(float) * 2 * N);
+    float *cli = (float *)malloc(sizeof(float) * 2 * N);
+    gen_input(in, N, 0x1234567u);
+
+    char inraw[640], outraw[640], pfile[640], cmd[2048];
+    snprintf(inraw, sizeof(inraw), "%s/in.raw", dir);
+    snprintf(outraw, sizeof(outraw), "%s/out.raw", dir);
+    snprintf(pfile, sizeof(pfile), "%s/a.exc", dir);
+    FILE *f = fopen(inraw, "wb");
+    fwrite(in, sizeof(float), (size_t)2 * N, f);
+    fclose(f);
+    hx_preset_save_file(pfile, &a);
+    snprintf(cmd, sizeof(cmd), "./huruexciter --raw --rate %d --config '%s' < '%s' > '%s'",
+             FS, pfile, inraw, outraw);
+    CHECK(system(cmd) == 0, "standalone CLI --raw render");
+
+    for (int pos = 0; pos < N; pos += BLOCK)
+        host_block(&h, in + 2 * pos, out + 2 * pos, BLOCK);
+
+    f = fopen(outraw, "rb");
+    size_t got = f ? fread(cli, sizeof(float), (size_t)2 * N, f) : 0;
+    if (f) fclose(f);
+    CHECK(got == (size_t)2 * N, "CLI output has %d frames", N);
+    int diff = 0;
+    float maxd = 0.0f;
+    for (int i = 0; i < 2 * N; ++i) {
+        float d = fabsf(out[i] - cli[i]);
+        if (out[i] != cli[i]) { ++diff; if (d > maxd) maxd = d; }
+    }
+    CHECK(diff == 0, "plugin output bit-identical to CLI (%d differing samples, max %.3g)",
+          diff, maxd);
+
+    /* ---- 5a. meters/spectrum after real audio ---- */
+    unsigned long long frames = __atomic_load_n(&sh->frames, __ATOMIC_ACQUIRE);
+    CHECK(sh->running == 1, "running flag set while processing");
+    CHECK(frames == (unsigned long long)N, "frame counter %llu == %d", frames, N);
+    CHECK(sh->in_level_db[0] > -30.0f && sh->in_level_db[0] < 0.0f &&
+          sh->in_level_db[1] > -30.0f && sh->in_level_db[1] < 0.0f,
+          "in levels %.2f / %.2f dB in range", sh->in_level_db[0], sh->in_level_db[1]);
+    CHECK(sh->out_level_db[0] > -30.0f && sh->out_level_db[0] < 0.0f,
+          "out level %.2f dB in range", sh->out_level_db[0]);
+    CHECK(sh->ax_level_db[0] > sh->out_level_db[0] - 40.0f && sh->ax_level_db[0] < 0.0f,
+          "AX level %.2f dB in range", sh->ax_level_db[0]);
+    CHECK(sh->in_peak_db[0] > sh->in_level_db[0] &&
+          sh->out_peak_db[0] > sh->out_level_db[0] &&
+          sh->ax_peak_db[0] > sh->ax_level_db[0],
+          "peak meters exceed RMS (in %.2f, out %.2f, ax %.2f peak dBFS)",
+          sh->in_peak_db[0], sh->out_peak_db[0], sh->ax_peak_db[0]);
+    CHECK(sh->in_level_db[0] != sh->in_level_db[1],
+          "L/R levels are independent (%.3f vs %.3f)", sh->in_level_db[0], sh->in_level_db[1]);
+    int moved = 0, nonzero_bins = 0;
+    for (int b = 0; b < HX_BINS; ++b) {
+        if (sh->out_bins_db[b] > -119.0f) ++nonzero_bins;
+        if (fabsf(sh->out_bins_db[b] - sh->in_bins_db[b]) > 1.0f) ++moved;
+    }
+    CHECK(nonzero_bins > 20 && moved > 10,
+          "spectrum published (%d bins above floor, %d changed in/out)",
+          nonzero_bins, moved);
+    host_close(&h);
+
+    /* ---- 3. live preset edit: output gain stepped -9 dB ---- */
+    HxPreset c;
+    hx_preset_default(&c);
+    c.mode = HX_MODE_MIX1;
+    c.ax_mix = 0.0f;
+    c.input_db = 0.0f;
+    c.output_db = 0.0f;
+    c.noise = 0.0f;
+    c.mains_hz = 0;
+    c.oversample = 1;
+    hx_shared_write_params(sh, &c);
+
+    if (host_open(&h, so) != 0) { fprintf(stderr, "re-open failed\n"); return 1; }
+    const int tN = 92 * BLOCK;
+    float *tone = (float *)malloc(sizeof(float) * 2 * tN);
+    float *tout = (float *)malloc(sizeof(float) * 2 * tN);
+    for (int i = 0; i < tN; ++i)
+        tone[2 * i] = tone[2 * i + 1] = (float)(0.25 * sin(2.0 * M_PI * 440.0 * i / FS));
+    for (int pos = 0; pos < tN / 2; pos += BLOCK)
+        host_block(&h, tone + 2 * pos, tout + 2 * pos, BLOCK);
+    double before = rms_db_range(tout, tN / 4, tN / 2, 0) -
+                    rms_db_range(tone, tN / 4, tN / 2, 0);
+    CHECK(fabs(before) < 0.05, "clean MIX1/0 dB: gain %.3f dB (expected 0)", before);
+
+    c.output_db = -9.0f;
+    hx_shared_write_params(sh, &c);
+    for (int pos = tN / 2; pos < tN; pos += BLOCK)
+        host_block(&h, tone + 2 * pos, tout + 2 * pos, BLOCK);
+    double after = rms_db_range(tout, 3 * tN / 4, tN, 1) -
+                   rms_db_range(tone, 3 * tN / 4, tN, 1);
+    CHECK(fabs(after + 9.0) < 0.05,
+          "live edit via shared file: output %.3f dB (expected -9)", after);
+
+    /* ---- 4. bypass is transparent + publishes flag ---- */
+    h.bypass = 1.0f;
+    host_block(&h, tone, tout, BLOCK);
+    int bdiff = 0;
+    for (int i = 0; i < 2 * BLOCK; ++i) if (tout[i] != tone[i]) ++bdiff;
+    CHECK(bdiff == 0, "bypass transparent (%d differing samples)", bdiff);
+    CHECK(sh->bypassed == 1, "bypassed flag published (%d)", sh->bypassed);
+    h.bypass = 0.0f;
+    host_block(&h, tone, tout, BLOCK);
+    CHECK(sh->bypassed == 0, "bypassed flag cleared (%d)", sh->bypassed);
+    host_close(&h);
+
+    /* ---- 5b. deactivate clears running ---- */
+    CHECK(sh->running == 0, "deactivate clears the running flag");
+
+    hx_shared_close(sh);
+    free(in); free(out); free(cli); free(tone); free(tout);
+
+    printf("\n%d checks, %d failures\n", checks, failures);
+    return failures ? 1 : 0;
+}
