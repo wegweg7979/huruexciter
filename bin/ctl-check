@@ -14,6 +14,8 @@ export XDG_CONFIG_HOME="$tmp/config"
 export XDG_STATE_HOME="$tmp/state"
 export HURUEXCITER_CTL_DRYRUN=1
 export HURUEXCITER_CTL_TARGET=dryrun.sink
+# Standalone sections must not see a real rack slot on the host.
+export HURUEXCITER_RACK_BIN=/nonexistent
 mkdir -p "$HOME/.local/bin" "$HOME/.local/lib/ladspa"
 cp "$root/bin/huruexciter-ctl" "$HOME/.local/bin/huruexciter-ctl"
 cp "$root/huruexciter" "$HOME/.local/bin/huruexciter"
@@ -249,6 +251,12 @@ else
     expect 'hururack slot 3' "$out" "racked input refuses with the rack message"
     expect 'hururack-ctl input' "$out" "racked input points at hururack-ctl"
 fi
+if out=$(HURUEXCITER_RACK_BIN="$tmp/fakebin/hururack" "$ctl" on 2>&1); then
+    bad "racked on was accepted"
+else
+    expect 'hururack slot 3' "$out" "racked on refuses and points at the rack"
+    expect 'hururack-ctl on' "$out" "racked on names hururack-ctl on"
+fi
 if out=$(HURUEXCITER_RACK_BIN="$tmp/fakebin/hururack" "$ctl" output alsa_output.pci.hw-speakers 2>&1); then
     bad "racked output was accepted"
 else
@@ -261,6 +269,16 @@ else
 fi
 [ "$(cat "$conf" 2>/dev/null)" = "$conf_before" ] && ok "racked refusals left the config untouched" || bad "racked refusals rewrote the config"
 [ "$(cat "$XDG_STATE_HOME/huruexciter/target" 2>/dev/null; cat "$XDG_STATE_HOME/huruexciter/input" 2>/dev/null)" = "$state_before" ] && ok "racked refusals left the state files untouched" || bad "racked refusals wrote state"
+# A live hururack chain also owns the sink chain even without a slot for us.
+mkdir -p "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d"
+echo "# rack" > "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-sink.conf"
+if out=$(HURUEXCITER_RACK_BIN=/nonexistent "$ctl" on 2>&1); then
+    bad "standalone on was accepted while a hururack chain is installed"
+else
+    expect 'hururack is installed' "$out" "standalone on refuses while hururack owns the chain"
+fi
+rm -f "$XDG_CONFIG_HOME/pipewire/pipewire.conf.d/90-hururack-sink.conf"
+[ "$(cat "$conf" 2>/dev/null)" = "$conf_before" ] && ok "rack-conflict refusal left the config untouched" || bad "rack-conflict refusal rewrote the config"
 out=$("$ctl" input 2>&1) && expect 'system' "$out" "a bare input read still works while racked" || bad "bare input read failed while racked: $out"
 out=$("$ctl" status 2>&1) || bad "status while racked failed: $out"
 out=$(HURUEXCITER_RACK_BIN=/nonexistent "$ctl" input system 2>&1) || bad "standalone input failed: $out"

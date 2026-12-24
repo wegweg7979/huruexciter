@@ -9,7 +9,7 @@
  *
  *   BP    - hardware bypass: subtle amplifier coloration, no excitement
  *   MIX1  - clean parallel blend      out = dry + mix * wet
- *   MIX2  - phase-shifted blend       out = dry + mix * allpass(wet)
+ *   MIX2  - phase-shifted blend       out = dry + 0.45*mix * allpass(wet)
  *   AX    - auxiliary send (100% wet, high-passed, AX MIX ignored)
  *
  * The analog panel add-ons are modeled too: hiss noise (off..orig) and

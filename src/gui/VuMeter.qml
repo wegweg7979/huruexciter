@@ -94,12 +94,7 @@ Item {
             ctx.lineWidth = 1
             ctx.beginPath(); ctx.arc(cx, cy, R - 34, aStart + 0.25, aEnd - 0.25); ctx.stroke()
 
-            // VU wordmark
-            ctx.fillStyle = theme.muted
-            ctx.font = "bold 11px " + theme.fontFamily
-            ctx.fillText("VU", cx, cy - R * 0.40)
-
-            // needle
+            // needle (drawn before the wordmark so it passes behind it)
             const na = (root.needleAngle - 90) * Math.PI / 180
             ctx.save()
             ctx.strokeStyle = theme.accent
@@ -110,6 +105,16 @@ Item {
             ctx.lineTo(cx + Math.cos(na) * (R - 12), cy + Math.sin(na) * (R - 12))
             ctx.stroke()
             ctx.restore()
+
+            // VU wordmark, with a face-coloured knockout so the needle
+            // passes behind the text instead of striking through it
+            ctx.font = "bold 11px " + theme.fontFamily
+            const wordmarkY = cy - R * 0.34
+            const wordmarkW = ctx.measureText("VU").width
+            ctx.fillStyle = theme.lighterBackground
+            ctx.fillRect(cx - wordmarkW / 2 - 4, wordmarkY - 8, wordmarkW + 8, 16)
+            ctx.fillStyle = theme.muted
+            ctx.fillText("VU", cx, wordmarkY)
             // pivot hub
             ctx.fillStyle = theme.darkBackground
             ctx.beginPath(); ctx.arc(cx, cy, 7, 0, Math.PI * 2); ctx.fill()

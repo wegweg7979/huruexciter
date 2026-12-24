@@ -370,9 +370,14 @@ static void control_update(HxState *s)
 
 int hx_init(HxState *s, int fs, int ch)
 {
+    if (!s) return -1;
+    /* Below ~1 kHz the 20 Hz DC blocker pole (R = 1 - 2*pi*20/fs) turns
+     * negative and the envelope/gate time constants collapse; above 768 kHz
+     * the biquads and halfband kernels are outside their design range. */
+    if (fs < 1000 || fs > 768000) return -1;
     build_kernels();
     memset(s, 0, sizeof(*s));
-    s->fs = fs > 0 ? fs : 48000;
+    s->fs = fs;
     s->ch = ch == 1 ? 1 : 2;
     HxPreset def;
     hx_preset_default(&def);
@@ -380,6 +385,11 @@ int hx_init(HxState *s, int fs, int ch)
     /* distinct deterministic noise seeds per channel */
     s->c[0].rng = 0x9e3779b9u;
     s->c[1].rng = 0x85ebca6bu;
+    /* no audio processed yet: silence, not 0 dBFS */
+    for (int c = 0; c < HX_MAX_CH; ++c) {
+        s->in_level_db[c] = s->out_level_db[c] = s->ax_level_db[c] = -120.0f;
+        s->in_peak_db[c] = s->out_peak_db[c] = s->ax_peak_db[c] = -120.0f;
+    }
     /* first hx_apply_rt after init applies instantly (CLI-equivalent) */
     s->rt_ready = 0;
     s->rt_active = 0;

@@ -196,7 +196,9 @@ ApplicationWindow {
                     Text {
                         visible: exc.racked
                         objectName: "rackHint"
-                        text: "slot " + (exc.rackSlot + 1) + " — in/out follow the chain (routing is set in hururack)"
+                        text: "slot " + (exc.rackSlot + 1) + " — routing set in hururack"
+                        elide: Text.ElideRight
+                        Layout.maximumWidth: 180
                         font.family: theme.fontFamily; font.pixelSize: 11
                         color: theme.yellow
                     }
@@ -238,21 +240,26 @@ ApplicationWindow {
                         text: "source: " + exc.sourceLabel
                         font.family: theme.fontFamily; font.pixelSize: 11; color: theme.muted
                         elide: Text.ElideRight
-                        Layout.maximumWidth: 180
+                        Layout.maximumWidth: 140
                     }
                     Text {
+                        visible: win.width >= 1280
                         text: (exc.engineRunning ? "● live" : "○ idle") + "   in " + win.fmtDb(Math.max(exc.levelInL, exc.levelInR))
                               + "   out " + win.fmtDb(Math.max(exc.levelOutL, exc.levelOutR))
                         font.family: "monospace"; font.pixelSize: 11
                         color: exc.engineRunning ? theme.foreground : theme.muted
                     }
-                    Item { Layout.fillWidth: true }
                     Text {
                         id: statusText
+                        objectName: "statusText"
                         text: exc.status !== "" ? exc.status
-                            : "drag knobs · click mode/meter · play to hear it"
+                            : (exc.chainOn ? "chain on · audio runs through huruexciter.sink"
+                                           : "drag knobs/selectors · play to hear it")
                         elide: Text.ElideRight
+                        horizontalAlignment: Text.AlignRight
                         font.family: theme.fontFamily; font.pixelSize: 11; color: theme.muted
+                        Layout.fillWidth: true
+                        Layout.minimumWidth: 100
                         Layout.maximumWidth: 420
                     }
                 }

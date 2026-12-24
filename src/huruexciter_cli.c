@@ -6,10 +6,16 @@
  *   huruexciter --print-config [opts]   show the effective preset
  *   huruexciter --list-presets | --list-modes
  */
+#include <dirent.h>
+#include <errno.h>
 #include <math.h>
+#include <signal.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/types.h>
+#include <sys/wait.h>
+#include <unistd.h>
 
 #include "huruexciter_dsp.h"
 
@@ -32,7 +38,7 @@ static void usage(FILE *out)
         "  --thresh DB         harmonic gate threshold (-60..0 dBFS)\n"
         "  --phase HZ          MIX2 allpass centre (400..4000, default 1250)\n"
         "  --oversample N      harmonic creator oversampling: 1, 2 or 4\n"
-        "  --rate HZ           sample rate for --raw / decode (default 48000)\n"
+        "  --rate HZ           sample rate for --raw / decode (1000..768000, default 48000)\n"
         "  --raw               raw f32le stereo on stdin -> stdout\n"
         "  --emit-conf         print the PipeWire filter-chain config block\n"
         "  --plugin PATH       plugin path written into the emitted config\n"
@@ -44,18 +50,56 @@ static void usage(FILE *out)
         "  --list-presets      list preset names\n");
 }
 
+static int cmp_names(const void *a, const void *b)
+{
+    const char * const *sa = (const char * const *)a;
+    const char * const *sb = (const char * const *)b;
+    return strcmp(*sa, *sb);
+}
+
+static void collect_presets(const char *dir, char ***names, size_t *n, size_t *cap)
+{
+    DIR *d = opendir(dir);
+    if (!d) return;
+    struct dirent *e;
+    while ((e = readdir(d)) != NULL) {
+        const size_t len = strlen(e->d_name);
+        if (len <= 4 || strcmp(e->d_name + len - 4, ".exc") != 0) continue;
+        if (*n == *cap) {
+            size_t nc = *cap ? *cap * 2 : 16;
+            char **grown = (char **)realloc(*names, nc * sizeof(*grown));
+            if (!grown) break;
+            *names = grown;
+            *cap = nc;
+        }
+        char *name = (char *)malloc(len - 3);
+        if (!name) break;
+        memcpy(name, e->d_name, len - 4);
+        name[len - 4] = '\0';
+        (*names)[(*n)++] = name;
+    }
+    closedir(d);
+}
+
 static void list_presets(void)
 {
-    const char *xdg = getenv("XDG_CONFIG_HOME");
     char dir[512];
-    if (xdg && *xdg) snprintf(dir, sizeof(dir), "%s/huruexciter/presets", xdg);
-    else snprintf(dir, sizeof(dir), "%s/.config/huruexciter/presets",
-                  getenv("HOME") ? getenv("HOME") : ".");
-    char cmd[700];
-    snprintf(cmd, sizeof(cmd),
-             "for d in presets '%s'; do ls -1 \"$d\" 2>/dev/null; done | "
-             "sed -n 's/\\.exc$//p' | sort -u", dir);
-    (void)system(cmd);
+    const char *xdg = getenv("XDG_CONFIG_HOME");
+    int dn;
+    if (xdg && *xdg) dn = snprintf(dir, sizeof(dir), "%s/huruexciter/presets", xdg);
+    else dn = snprintf(dir, sizeof(dir), "%s/.config/huruexciter/presets",
+                       getenv("HOME") ? getenv("HOME") : ".");
+    char **names = NULL;
+    size_t n = 0, cap = 0;
+    collect_presets("presets", &names, &n, &cap);
+    if (dn > 0 && dn < (int)sizeof(dir))
+        collect_presets(dir, &names, &n, &cap);
+    if (n > 1) qsort(names, n, sizeof(*names), cmp_names);
+    for (size_t i = 0; i < n; ++i) {
+        if (i == 0 || strcmp(names[i], names[i - 1]) != 0) printf("%s\n", names[i]);
+        free(names[i]);
+    }
+    free(names);
 }
 
 static void print_line(const char *line, void *ud)
@@ -122,7 +166,9 @@ static void emit_conf(const char *plugin, const char *target, const char *input)
     printf("                    {\n");
     printf("                        type   = ladspa\n");
     printf("                        name   = exc\n");
-    printf("                        plugin = \"%s\"\n", pl);
+    printf("                        plugin = ");
+    print_conf_string(pl);
+    printf("\n");
     printf("                        label  = huruexciter_ax\n");
     printf("                        control = {\n");
     printf("                            0 = 0\n"); /* Bypass = off */
@@ -159,7 +205,11 @@ static void emit_conf(const char *plugin, const char *target, const char *input)
     printf("                node.name    = \"huruexciter.playback\"\n");
     if (lat > 0) printf("                node.latency = \"%d/48000\"\n", lat);
     printf("                node.passive = true\n");
-    if (target && *target) printf("                node.target  = \"%s\"\n", target);
+    if (target && *target) {
+        printf("                node.target  = ");
+        print_conf_string(target);
+        printf("\n");
+    }
     printf("            }\n");
     printf("        }\n");
     printf("    }\n");
@@ -180,6 +230,85 @@ static int process_raw(HxState *st, FILE *in, FILE *out, int ch)
             return -1;
     }
     return 0;
+}
+
+static int child_failed(pid_t pid)
+{
+    int status = 0;
+    if (waitpid(pid, &status, 0) < 0) return 1;
+    return !(WIFEXITED(status) && WEXITSTATUS(status) == 0);
+}
+
+/* File mode: decoder ffmpeg -> this process -> encoder ffmpeg, wired with
+ * pipes and fork/exec. Filenames are argv entries, never shell text, so a
+ * filename containing quotes or semicolons cannot inject commands. */
+static int process_file_mode(HxState *st, const char *in_path, const char *out_path, int fs)
+{
+    char rate[32];
+    snprintf(rate, sizeof(rate), "%d", fs);
+    int dec_pipe[2] = { -1, -1 };
+    int enc_pipe[2] = { -1, -1 };
+    if (pipe(dec_pipe) != 0) return -1;
+    if (pipe(enc_pipe) != 0) {
+        close(dec_pipe[0]); close(dec_pipe[1]);
+        return -1;
+    }
+    signal(SIGPIPE, SIG_IGN);
+
+    pid_t dec = fork();
+    if (dec < 0) {
+        close(dec_pipe[0]); close(dec_pipe[1]);
+        close(enc_pipe[0]); close(enc_pipe[1]);
+        return -1;
+    }
+    if (dec == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        dup2(dec_pipe[1], STDOUT_FILENO);
+        close(dec_pipe[0]); close(dec_pipe[1]);
+        close(enc_pipe[0]); close(enc_pipe[1]);
+        execlp("ffmpeg", "ffmpeg", "-v", "error", "-nostdin",
+               "-i", in_path, "-f", "f32le", "-acodec", "pcm_f32le",
+               "-ac", "2", "-ar", rate, "-", (char *)NULL);
+        _exit(127);
+    }
+
+    pid_t enc = fork();
+    if (enc < 0) {
+        close(dec_pipe[0]); close(dec_pipe[1]);
+        close(enc_pipe[0]); close(enc_pipe[1]);
+        (void)child_failed(dec);
+        return -1;
+    }
+    if (enc == 0) {
+        signal(SIGPIPE, SIG_DFL);
+        dup2(enc_pipe[0], STDIN_FILENO);
+        close(dec_pipe[0]); close(dec_pipe[1]);
+        close(enc_pipe[0]); close(enc_pipe[1]);
+        execlp("ffmpeg", "ffmpeg", "-v", "error", "-nostdin", "-y",
+               "-f", "f32le", "-ar", rate, "-ac", "2", "-i", "-", out_path,
+               (char *)NULL);
+        _exit(127);
+    }
+
+    close(dec_pipe[1]);
+    close(enc_pipe[0]);
+    FILE *fin = fdopen(dec_pipe[0], "r");
+    FILE *fout = fdopen(enc_pipe[1], "w");
+    if (!fin || !fout) {
+        if (fin) fclose(fin); else close(dec_pipe[0]);
+        if (fout) fclose(fout); else close(enc_pipe[1]);
+        (void)child_failed(dec);
+        (void)child_failed(enc);
+        return -1;
+    }
+    int rc = process_raw(st, fin, fout, 2);
+    /* Closing fout gives the encoder its EOF; closing fin makes a still-
+     * running decoder see a broken pipe instead of blocking forever. */
+    fclose(fout);
+    fclose(fin);
+    if (child_failed(dec)) rc = -1;
+    if (child_failed(enc)) rc = -1;
+    return rc;
 }
 
 int main(int argc, char *argv[])
@@ -250,7 +379,15 @@ int main(int argc, char *argv[])
         } else if (!strcmp(argv[i], "--oversample") && i + 1 < argc) {
             p.oversample = atoi(argv[++i]);
         } else if (!strcmp(argv[i], "--rate") && i + 1 < argc) {
-            fs = atoi(argv[++i]);
+            const char *rv = argv[++i];
+            char *end = NULL;
+            errno = 0;
+            long v = strtol(rv, &end, 10);
+            if (errno != 0 || !end || *end != '\0' || v < 1000 || v > 768000) {
+                fprintf(stderr, "huruexciter: invalid --rate '%s' (1000..768000 Hz)\n", rv);
+                return 2;
+            }
+            fs = (int)v;
         } else if (!strcmp(argv[i], "--raw")) raw = 1;
         else if (!strcmp(argv[i], "--emit-conf")) emit = 1;
         else if (!strcmp(argv[i], "--plugin") && i + 1 < argc) plugin = argv[++i];
@@ -282,24 +419,17 @@ int main(int argc, char *argv[])
 
     hx_preset_clamp(&p);
     HxState st;
-    hx_init(&st, fs, 2);
+    if (hx_init(&st, fs, 2) != 0) {
+        fprintf(stderr, "huruexciter: cannot initialise DSP at %d Hz\n", fs);
+        return 2;
+    }
     hx_apply(&st, &p);
 
     if (raw) return process_raw(&st, stdin, stdout, 2) == 0 ? 0 : 1;
 
-    char cmd[2048];
-    snprintf(cmd, sizeof(cmd),
-             "ffmpeg -v error -nostdin -i '%s' -f f32le -acodec pcm_f32le -ac 2 -ar %d -",
-             pos[0], fs);
-    FILE *pin = popen(cmd, "r");
-    if (!pin) { fprintf(stderr, "huruexciter: cannot start ffmpeg\n"); return 1; }
-    snprintf(cmd, sizeof(cmd),
-             "ffmpeg -v error -nostdin -y -f f32le -ar %d -ac 2 -i - '%s'",
-             fs, pos[1]);
-    FILE *pout = popen(cmd, "w");
-    if (!pout) { pclose(pin); fprintf(stderr, "huruexciter: cannot start ffmpeg\n"); return 1; }
-    int rc = process_raw(&st, pin, pout, 2);
-    if (pclose(pin) != 0) rc = -1;
-    if (pclose(pout) != 0) rc = -1;
-    return rc == 0 ? 0 : 1;
+    if (process_file_mode(&st, pos[0], pos[1], fs) != 0) {
+        fprintf(stderr, "huruexciter: rendering failed (ffmpeg missing or bad input?)\n");
+        return 1;
+    }
+    return 0;
 }

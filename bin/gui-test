@@ -14,7 +14,16 @@ trap 'rm -rf "$runtime" "$shotdir"' EXIT
 
 XDG_RUNTIME_DIR="$runtime" XDG_CONFIG_HOME="$runtime/config" \
 QT_QPA_PLATFORM=offscreen QT_QUICK_BACKEND=software \
-    "$root/build/huruexciter-gui" --demo --shot "$shotdir/smoke.png"
+    "$root/build/huruexciter-gui" --demo --shot "$shotdir/smoke.png" 2>"$shotdir/stderr.log" || {
+    cat "$shotdir/stderr.log" >&2
+    echo "bin/gui-test: the window failed to render" >&2
+    exit 1
+}
+if grep -qiE 'qml:|TypeError|Cannot assign|Unable to assign' "$shotdir/stderr.log"; then
+    cat "$shotdir/stderr.log" >&2
+    echo "bin/gui-test: QML errors in the offscreen render" >&2
+    exit 1
+fi
 test -s "$shotdir/smoke.png" || {
     echo "bin/gui-test: the window did not render — see the QML errors above" >&2
     exit 1

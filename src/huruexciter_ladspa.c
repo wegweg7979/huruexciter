@@ -157,11 +157,29 @@ static void hx_run(LADSPA_Handle inst, unsigned long SampleCount)
         }
     }
 
+    /* hx_process() reports the meters of its own call, and the host block
+     * may be split into several plugin chunks: average the per-chunk linear
+     * energy (weighted by chunk length) and keep the largest peak so the
+     * published levels describe the whole run(), not just its last chunk. */
+    double in_ms[HX_MAX_CH] = {0.0}, out_ms[HX_MAX_CH] = {0.0}, ax_ms[HX_MAX_CH] = {0.0};
+    float in_pk[HX_MAX_CH], out_pk[HX_MAX_CH], ax_pk[HX_MAX_CH];
+    for (int c = 0; c < HX_MAX_CH; ++c) {
+        in_pk[c] = out_pk[c] = ax_pk[c] = -1000.0f;
+    }
     unsigned long done = 0;
     int fresh = 0;
     while (done < SampleCount) {
         unsigned long n = SampleCount - done;
         if (n > HX_PLUGIN_CHUNK) n = HX_PLUGIN_CHUNK;
+        if (byp) {
+            /* true bypass: sample-transparent copy of the raw input */
+            for (unsigned long i = 0; i < n; ++i) {
+                outL[done + i] = inL[done + i];
+                outR[done + i] = inR[done + i];
+            }
+            done += n;
+            continue;
+        }
         for (unsigned long i = 0; i < n; ++i) {
             float l = inL[done + i], r = inR[done + i];
             if (!isfinite(l)) l = 0.0f;
@@ -170,32 +188,38 @@ static void hx_run(LADSPA_Handle inst, unsigned long SampleCount)
             p->buf[2 * i + 1] = r;
             p->mono_in[i] = 0.5f * (l + r);
         }
-        if (!byp) {
-            hx_process(&p->dsp, p->buf, (int)n);
-            for (unsigned long i = 0; i < n; ++i)
-                p->mono_out[i] = 0.5f * (p->buf[2 * i] + p->buf[2 * i + 1]);
-            if (hx_spec_push(&p->spec_in, p->mono_in, (int)n, p->in_bins)) fresh = 1;
-            if (hx_spec_push(&p->spec_out, p->mono_out, (int)n, p->out_bins)) fresh = 1;
-        } else {
-            p->bins_valid = 0;
-            p->has_meter = 0;
-        }
+        hx_process(&p->dsp, p->buf, (int)n);
         for (unsigned long i = 0; i < n; ++i) {
+            p->mono_out[i] = 0.5f * (p->buf[2 * i] + p->buf[2 * i + 1]);
             outL[done + i] = p->buf[2 * i];
             outR[done + i] = p->buf[2 * i + 1];
+        }
+        if (hx_spec_push(&p->spec_in, p->mono_in, (int)n, p->in_bins)) fresh = 1;
+        if (hx_spec_push(&p->spec_out, p->mono_out, (int)n, p->out_bins)) fresh = 1;
+        const double w = (double)n / (double)SampleCount;
+        for (int c = 0; c < HX_MAX_CH; ++c) {
+            in_ms[c] += pow(10.0, (double)p->dsp.in_level_db[c] / 10.0) * w;
+            out_ms[c] += pow(10.0, (double)p->dsp.out_level_db[c] / 10.0) * w;
+            ax_ms[c] += pow(10.0, (double)p->dsp.ax_level_db[c] / 10.0) * w;
+            if (p->dsp.in_peak_db[c] > in_pk[c]) in_pk[c] = p->dsp.in_peak_db[c];
+            if (p->dsp.out_peak_db[c] > out_pk[c]) out_pk[c] = p->dsp.out_peak_db[c];
+            if (p->dsp.ax_peak_db[c] > ax_pk[c]) ax_pk[c] = p->dsp.ax_peak_db[c];
         }
         done += n;
     }
 
     p->frames += SampleCount;
-    if (!byp) {
+    if (byp) {
+        p->bins_valid = 0;
+        p->has_meter = 0;
+    } else {
         for (int c = 0; c < HX_MAX_CH; ++c) {
-            p->in_level_db[c] = p->dsp.in_level_db[c];
-            p->out_level_db[c] = p->dsp.out_level_db[c];
-            p->ax_level_db[c] = p->dsp.ax_level_db[c];
-            p->in_peak_db[c] = p->dsp.in_peak_db[c];
-            p->out_peak_db[c] = p->dsp.out_peak_db[c];
-            p->ax_peak_db[c] = p->dsp.ax_peak_db[c];
+            p->in_level_db[c] = (float)(10.0 * log10(in_ms[c] + 1e-24));
+            p->out_level_db[c] = (float)(10.0 * log10(out_ms[c] + 1e-24));
+            p->ax_level_db[c] = (float)(10.0 * log10(ax_ms[c] + 1e-24));
+            p->in_peak_db[c] = in_pk[c];
+            p->out_peak_db[c] = out_pk[c];
+            p->ax_peak_db[c] = ax_pk[c];
         }
         p->has_meter = 1;
         if (fresh) p->bins_valid = 1;

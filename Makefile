@@ -43,7 +43,12 @@ tools/shared_lifecycle_check: tools/shared_lifecycle_check.c $(SHAREDSRC) \
 install: all
 	install -Dm755 huruexciter $(BINDIR)/huruexciter
 	install -Dm755 huruexciter.so $(LADSPADIR)/huruexciter.so
-	install -Dm755 bin/huruexciter-ctl $(BINDIR)/huruexciter-ctl
+	install -d $(BINDIR)
+	sed -e 's|^PLUGIN=.*|PLUGIN="$${HURUEXCITER_PLUGIN:-$(LADSPADIR)/huruexciter.so}"|' \
+	    -e 's|^BIN=.*|BIN="$${HURUEXCITER_BIN:-$(BINDIR)/huruexciter}"|' \
+	    bin/huruexciter-ctl > $(BINDIR)/.huruexciter-ctl.tmp
+	chmod 755 $(BINDIR)/.huruexciter-ctl.tmp
+	mv $(BINDIR)/.huruexciter-ctl.tmp $(BINDIR)/huruexciter-ctl
 	mkdir -p $(CONFDIR)
 	install -m 644 presets/*.exc $(CONFDIR)/
 

@@ -54,6 +54,9 @@ private slots:
     void hardwarePanelPresent();
     void clickModeAndMeterSelectors();
     void knobsDriveModel();
+    void knobWholeCellDrags();
+    void selectorKnobDrags();
+    void footerStatusVisible();
     void demoMetersFollowSelection();
     void devicePickersFollowModel();
     void rackedLocksPickers();
@@ -206,6 +209,124 @@ void QmlWiringTests::knobsDriveModel()
     QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, nup);
     QTest::qWait(120);
     QVERIFY2(exc.noise() > 0.5, qPrintable(QString("noise %1").arg(exc.noise())));
+}
+
+void QmlWiringTests::knobWholeCellDrags()
+{
+    QTemporaryDir tmp;
+    setEnv(tmp);
+    ExcModel exc;
+    exc.setRawPreset(factoryPreset());
+
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+    engine.rootContext()->setContextProperty(QStringLiteral("exc"), &exc);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(HURUEXCITER_SOURCE_DIR "/src/gui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml failed to load");
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(window);
+    window->resize(1080, 760);
+    window->show();
+    QTest::qWait(300);
+
+    QQuickItem *root = window->contentItem();
+    QQuickItem *knob = findByName(root, QStringLiteral("inputKnob"));
+    QVERIFY2(knob, "inputKnob not found");
+    const QPointF labelPoint = knob->mapToScene(QPointF(knob->width() / 2, 8));
+    const QPoint up((int)labelPoint.x(), (int)labelPoint.y() - 30);
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, labelPoint.toPoint());
+    QTest::qWait(40);
+    QTest::mouseMove(window, up);
+    QTest::qWait(80);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, up);
+    QTest::qWait(120);
+    QVERIFY2(exc.inputDb() > 2.0,
+             qPrintable(QStringLiteral("label-area drag did not move inputDb: %1").arg(exc.inputDb())));
+    QVERIFY(exc.canUndo());
+}
+
+void QmlWiringTests::selectorKnobDrags()
+{
+    QTemporaryDir tmp;
+    setEnv(tmp);
+    ExcModel exc;
+    exc.setRawPreset(factoryPreset());
+    QCOMPARE(exc.mode(), (int)HX_MODE_MIX1);
+
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+    engine.rootContext()->setContextProperty(QStringLiteral("exc"), &exc);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(HURUEXCITER_SOURCE_DIR "/src/gui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml failed to load");
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(window);
+    window->resize(1080, 760);
+    window->show();
+    QTest::qWait(300);
+
+    QQuickItem *root = window->contentItem();
+    QQuickItem *dial = findByName(root, QStringLiteral("modeSelectorDial"));
+    QVERIFY2(dial, "modeSelectorDial not found");
+    const QPointF c = dial->mapToScene(QPointF(dial->width() / 2, dial->height() / 2));
+    const QPoint up((int)c.x(), (int)c.y() - 30);
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, c.toPoint());
+    QTest::qWait(40);
+    QTest::mouseMove(window, up);
+    QTest::qWait(80);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, up);
+    QTest::qWait(120);
+    QCOMPARE(exc.mode(), (int)HX_MODE_MIX2);
+
+    /* A plain click on the dial still advances one detent. */
+    QTest::mouseClick(window, Qt::LeftButton, Qt::NoModifier, c.toPoint());
+    QTest::qWait(120);
+    QCOMPARE(exc.mode(), (int)HX_MODE_AX);
+
+    /* A sub-threshold wiggle (12px, rounds to no detent) still counts as a
+     * click on release, not a swallowed drag. */
+    const QPoint tinyUp((int)c.x(), (int)c.y() - 12);
+    QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, c.toPoint());
+    QTest::qWait(40);
+    QTest::mouseMove(window, tinyUp);
+    QTest::qWait(80);
+    QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, tinyUp);
+    QTest::qWait(120);
+    QCOMPARE(exc.mode(), (int)HX_MODE_BP);
+}
+
+void QmlWiringTests::footerStatusVisible()
+{
+    QTemporaryDir tmp;
+    setEnv(tmp);
+    ExcModel exc;
+    exc.setRawPreset(factoryPreset());
+
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+    engine.rootContext()->setContextProperty(QStringLiteral("exc"), &exc);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(HURUEXCITER_SOURCE_DIR "/src/gui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml failed to load");
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(window);
+    /* Narrow tiled window: the footer used to overflow and clip the whole
+     * status message (so chain/playback errors were invisible). */
+    window->resize(941, 1021);
+    window->show();
+    QTest::qWait(300);
+
+    QQuickItem *root = window->contentItem();
+    QQuickItem *status = findByName(root, QStringLiteral("statusText"));
+    QVERIFY2(status, "statusText not found");
+    QVERIFY(status->isVisible());
+    QVERIFY(status->width() >= 99.0);
+    QVERIFY2(status->mapToScene(QPointF(status->width(), 0)).x() <= window->width() + 0.5,
+             qPrintable(QStringLiteral("status right edge %1 > window %2")
+                            .arg(status->mapToScene(QPointF(status->width(), 0)).x())
+                            .arg(window->width())));
+    QVERIFY(!status->property("text").toString().isEmpty());
 }
 
 void QmlWiringTests::demoMetersFollowSelection()

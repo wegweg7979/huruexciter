@@ -41,6 +41,15 @@ Theme::Theme(const QString &currentDirectory, QObject *parent, const QString &hy
     m_debounce.setSingleShot(true);
     m_debounce.setInterval(120);
     connect(&m_debounce, &QTimer::timeout, this, &Theme::reload);
+    /* The other half of live theming: actually react to watcher events.
+     * Previously paths were armed but nothing was connected, so a theme
+     * switch while the window was open never took effect. reload() re-arms
+     * the watcher, hence the debounce absorbing the burst of file+directory
+     * signals a theme swap produces. */
+    connect(&m_watcher, &QFileSystemWatcher::directoryChanged, this,
+            [this](const QString &) { m_debounce.start(); });
+    connect(&m_watcher, &QFileSystemWatcher::fileChanged, this,
+            [this](const QString &) { m_debounce.start(); });
 
     // Rounding can change at runtime (a theme may set it) and lives behind
     // `hyprctl`, so poll rather than watch a file.
@@ -48,13 +57,22 @@ Theme::Theme(const QString &currentDirectory, QObject *parent, const QString &hy
     connect(&m_roundingPoll, &QTimer::timeout, this, &Theme::refreshRounding);
     m_roundingPoll.start();
 
-    m_pixelFontFamily = pixelFamily(m_fontFamily);
-
     reload();
+    // Resolve the pixel face after reload() has read the shell font, so the
+    // fallback is that font (not the constructor's default monospace).
+    m_pixelFontFamily = pixelFamily(m_fontFamily);
     refreshRounding();
 }
 
-Theme::~Theme() = default;
+Theme::~Theme()
+{
+    if (m_roundProc) {
+        m_roundProc->disconnect(this);
+        m_roundProc->kill();
+        m_roundProc->waitForFinished(200);
+        m_roundProc = nullptr;
+    }
+}
 
 QHash<QString, QString> Theme::readColors(const QString &path)
 {
@@ -132,8 +150,10 @@ void Theme::reload()
     // The shell's own font is what the bar is drawn in; a monospace fallback is
     // the honest default when the setting is missing.
     const QString shellToml = qEnvironmentVariable(
-        "FLEXEQ_SHELL_TOML",
-        QDir::homePath() + QStringLiteral("/.config/omarchy/shell.toml"));
+        "HURUEXCITER_SHELL_TOML",
+        qEnvironmentVariable(
+            "FLEXEQ_SHELL_TOML",
+            QDir::homePath() + QStringLiteral("/.config/omarchy/shell.toml")));
     QFile toml(shellToml);
     if (toml.open(QIODevice::ReadOnly | QIODevice::Text)) {
         static const QRegularExpression fontRe(
@@ -150,18 +170,32 @@ void Theme::reload()
 
 void Theme::refreshRounding()
 {
-    QProcess proc;
-    proc.start(m_hyprctl, {QStringLiteral("-j"), QStringLiteral("getoption"),
-                           QStringLiteral("decoration:rounding")});
-    if (!proc.waitForFinished(1200) || proc.exitStatus() != QProcess::NormalExit)
-        return;
-    static const QRegularExpression intRe(QStringLiteral(R"re("int"\s*:\s*(-?\d+))re"));
-    const auto match = intRe.match(QString::fromUtf8(proc.readAllStandardOutput()));
-    if (!match.hasMatch())
-        return;
-    const int radius = std::max(0, match.captured(1).toInt());
-    if (radius == m_radius)
-        return;
-    m_radius = radius;
-    emit changed();
+    /* Async: this runs on a 5 s GUI-thread timer, and a synchronous
+     * waitForFinished here froze the window whenever hyprctl was slow. */
+    if (m_roundProc) return;
+    QProcess *proc = new QProcess(this);
+    m_roundProc = proc;
+    connect(proc, &QProcess::errorOccurred, this, [this, proc](QProcess::ProcessError) {
+        if (m_roundProc == proc) m_roundProc = nullptr;
+        proc->deleteLater();
+    });
+    connect(proc, qOverload<int, QProcess::ExitStatus>(&QProcess::finished), this,
+            [this, proc](int, QProcess::ExitStatus status) {
+                if (m_roundProc == proc) m_roundProc = nullptr;
+                const QString out = QString::fromUtf8(proc->readAllStandardOutput());
+                proc->deleteLater();
+                if (status != QProcess::NormalExit)
+                    return;
+                static const QRegularExpression intRe(QStringLiteral(R"re("int"\s*:\s*(-?\d+))re"));
+                const auto match = intRe.match(out);
+                if (!match.hasMatch())
+                    return;
+                const int radius = std::max(0, match.captured(1).toInt());
+                if (radius == m_radius)
+                    return;
+                m_radius = radius;
+                emit changed();
+            });
+    proc->start(m_hyprctl, {QStringLiteral("-j"), QStringLiteral("getoption"),
+                            QStringLiteral("decoration:rounding")});
 }

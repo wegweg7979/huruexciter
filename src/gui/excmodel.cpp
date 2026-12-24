@@ -27,10 +27,23 @@ ExcModel::ExcModel(QObject *parent) : QObject(parent)
     if (hx_shared_default_path(path, sizeof(path)) == 0) {
         m_sharedPath = QString::fromLocal8Bit(path);
         m_sh = hx_shared_open(path, 1);
-        if (m_sh) hx_shared_write_params(m_sh, &m_p);
     }
 
     m_engine = new ExcEngine(this);
+    connect(m_engine, &ExcEngine::playbackError, this, [this](const QString &message) {
+        m_engineFailed = true;
+        setStatus(QStringLiteral("playback failed: %1").arg(message));
+    });
+    connect(m_engine, &QThread::finished, this, [this]() {
+        if (m_engine->isRunning()) return; /* stale event from a previous run */
+        if (m_playing) {
+            m_playing = false;
+            emit playingChanged();
+            if (!m_engineFailed)
+                setStatus(QStringLiteral("playback stopped"));
+        }
+        m_engineFailed = false;
+    });
     m_poll.setInterval(33);
     connect(&m_poll, &QTimer::timeout, this, &ExcModel::poll);
     m_poll.start();
@@ -180,6 +193,7 @@ void ExcModel::undo()
     m_p = m_undo.back();
     m_undo.pop_back();
     hx_preset_clamp(&m_p);
+    m_loadedPreset.clear();
     writeShared();
     emit paramsChanged();
     emit historyChanged();
@@ -193,6 +207,7 @@ void ExcModel::redo()
     m_p = m_redo.back();
     m_redo.pop_back();
     hx_preset_clamp(&m_p);
+    m_loadedPreset.clear();
     writeShared();
     emit paramsChanged();
     emit historyChanged();
@@ -220,6 +235,7 @@ void ExcModel::setMeterMode(int meter)
 
 void ExcModel::setInputDb(double db)
 {
+    if (!std::isfinite(db) || (float)db == m_p.input_db) return;
     snap();
     m_p.input_db = (float)db;
     m_loadedPreset.clear();
@@ -228,6 +244,7 @@ void ExcModel::setInputDb(double db)
 
 void ExcModel::setAxMix(double mix)
 {
+    if (!std::isfinite(mix) || (float)mix == m_p.ax_mix) return;
     snap();
     m_p.ax_mix = (float)mix;
     m_loadedPreset.clear();
@@ -236,6 +253,7 @@ void ExcModel::setAxMix(double mix)
 
 void ExcModel::setOutputDb(double db)
 {
+    if (!std::isfinite(db) || (float)db == m_p.output_db) return;
     snap();
     m_p.output_db = (float)db;
     m_loadedPreset.clear();
@@ -244,6 +262,7 @@ void ExcModel::setOutputDb(double db)
 
 void ExcModel::setNoise(double noise)
 {
+    if (!std::isfinite(noise) || (float)noise == m_p.noise) return;
     snap();
     m_p.noise = (float)noise;
     m_loadedPreset.clear();
@@ -307,6 +326,8 @@ void ExcModel::play()
     }
     m_engine->stopEngine();
     m_engine->setSourceFile(m_source);
+    m_engine->resetStop();
+    m_engineFailed = false;
     m_playing = true;
     m_engine->start();
     emit playingChanged();
@@ -384,7 +405,20 @@ void ExcModel::demoSeed()
 void ExcModel::refreshChain()
 {
     if (m_demo) return;
-    if (m_ctlProc || m_chainBusy) return;
+    if (m_ctlProc || m_chainBusy) {
+        /* A probe/action is already running: don't drop this refresh on
+         * the floor (a toggle in between would use the stale racked flag
+         * and call the wrong ctl). The running probe's finish handler
+         * re-enters refreshChain(), so a single deferred retry suffices. */
+        if (!m_chainRetryPending) {
+            m_chainRetryPending = true;
+            QTimer::singleShot(250, this, [this]() {
+                m_chainRetryPending = false;
+                refreshChain();
+            });
+        }
+        return;
+    }
     m_chainStage = 1;
     QProcess *probe = new QProcess(this);
     m_ctlProc = probe;
@@ -395,6 +429,7 @@ void ExcModel::refreshChain()
         m_racked = false;
         m_rackSlot = -1;
         m_chainStage = 0;
+        probe->deleteLater();
         if (was) emit chainChanged();
         refreshChainStatus();
     });
@@ -425,12 +460,23 @@ void ExcModel::refreshChain()
 void ExcModel::refreshChainStatus()
 {
     if (m_demo) return;
-    if (m_ctlProc || m_chainBusy) return;
+    if (m_ctlProc || m_chainBusy) {
+        if (!m_chainStatusRetryPending) {
+            m_chainStatusRetryPending = true;
+            QTimer::singleShot(250, this, [this]() {
+                m_chainStatusRetryPending = false;
+                refreshChainStatus();
+            });
+        }
+        return;
+    }
     QProcess *p = new QProcess(this);
     m_ctlProc = p;
     connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError) {
-        if (m_ctlProc == p) m_ctlProc = nullptr;
-        if (m_chainOn) { m_chainOn = false; emit chainChanged(); }
+        if (m_ctlProc == p) {
+            m_ctlProc = nullptr;
+            if (m_chainOn) { m_chainOn = false; emit chainChanged(); }
+        }
         p->deleteLater();
     });
     connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
@@ -457,7 +503,7 @@ void ExcModel::refreshChainStatus()
         if (m_chainBypassed != byp) { m_chainBypassed = byp; emit chainChanged(); }
         bool devChanged = false;
         if (!inp.isEmpty() && inp != QStringLiteral("(unset)") && m_inputRaw != inp) { m_inputRaw = inp; devChanged = true; }
-        if (m_outputRaw != tgt) { m_outputRaw = tgt; devChanged = true; }
+        if (!tgt.isEmpty() && tgt != QStringLiteral("(unset)") && m_outputRaw != tgt) { m_outputRaw = tgt; devChanged = true; }
         if (devChanged) emit devicesChanged();
         p->deleteLater();
     });
@@ -474,14 +520,17 @@ void ExcModel::toggleChain()
     m_ctlProc = p;
     const QString prog = m_racked ? QStringLiteral("hururack-ctl") : QStringLiteral("huruexciter-ctl");
     const QString action = m_chainOn ? QStringLiteral("off") : QStringLiteral("on");
+    if (action == QLatin1String("on") && m_playing) stop();
     setStatus(action == QLatin1String("on")
                   ? QStringLiteral("enabling the huruexciter chain — PipeWire restarts, audio drops ~2 s…")
                   : QStringLiteral("disabling the huruexciter chain — PipeWire restarts, audio drops ~2 s…"));
     connect(p, &QProcess::errorOccurred, this, [this, p, prog](QProcess::ProcessError) {
-        if (m_ctlProc == p) m_ctlProc = nullptr;
-        m_chainBusy = false;
-        emit chainChanged();
-        setStatus(QStringLiteral("%1 is not available (install it with 'make install')").arg(prog));
+        if (m_ctlProc == p) {
+            m_ctlProc = nullptr;
+            m_chainBusy = false;
+            emit chainChanged();
+            setStatus(QStringLiteral("%1 is not available (install it with 'make install')").arg(prog));
+        }
         p->deleteLater();
     });
     connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
@@ -490,10 +539,12 @@ void ExcModel::toggleChain()
         const QString err = QString::fromLocal8Bit(p->readAllStandardError()).trimmed();
         const QStringList lines = out.split(QLatin1Char('\n'), Qt::SkipEmptyParts);
         const QString last = lines.isEmpty() ? QString() : lines.last().trimmed();
-        if (m_ctlProc == p) m_ctlProc = nullptr;
+        if (m_ctlProc != p) { p->deleteLater(); return; }
+        m_ctlProc = nullptr;
         m_chainBusy = false;
-        m_chainOn = (rc == 0);
-        if (action == QLatin1String("off") && rc == 0) m_chainOn = false;
+        /* Only a successful command changes the chain state: a failed "off"
+         * must not report the chain as disabled. */
+        if (rc == 0) m_chainOn = (action == QLatin1String("on"));
         emit chainChanged();
         if (rc != 0)
             setStatus(err.isEmpty() ? QStringLiteral("%1 %2 failed (rc %3)").arg(prog, action).arg(rc)
@@ -516,10 +567,12 @@ void ExcModel::runCtlAction(const QString &action, const QStringList &args, cons
     QProcess *p = new QProcess(this);
     m_ctlProc = p;
     connect(p, &QProcess::errorOccurred, this, [this, p](QProcess::ProcessError) {
-        if (m_ctlProc == p) m_ctlProc = nullptr;
-        m_chainBusy = false;
-        emit chainChanged();
-        setStatus(QStringLiteral("%1 is not available (install it with 'make install')").arg(p->program()));
+        if (m_ctlProc == p) {
+            m_ctlProc = nullptr;
+            m_chainBusy = false;
+            emit chainChanged();
+            setStatus(QStringLiteral("%1 is not available (install it with 'make install')").arg(p->program()));
+        }
         p->deleteLater();
     });
     connect(p, qOverload<int, QProcess::ExitStatus>(&QProcess::finished),
@@ -670,8 +723,43 @@ void ExcModel::seedDemoDevices()
 void ExcModel::poll()
 {
     if (!m_sh || m_demo) return;
+    const auto clearMeters = [this]() {
+        m_running = false;
+        for (int m = 0; m < HX_METER_COUNT; ++m)
+            for (int c = 0; c < HX_MAX_CH; ++c) {
+                m_level_db[m][c] = -120.0f;
+                m_peak_db[m][c] = -120.0f;
+            }
+        emit levelsChanged();
+    };
     unsigned p1 = __atomic_load_n(&m_sh->pseq, __ATOMIC_ACQUIRE);
-    if (p1 == m_lastPseq) return;
+    if (p1 == m_lastPseq) {
+        m_stuckOdd = 0;
+        /* No fresh levels, but a publisher that stopped without a final
+         * pseq bump (or died) must not leave the meters/running flag stuck
+         * live: re-check the plain running flag before giving up. */
+        if (m_running && !m_sh->running) {
+            clearMeters();
+        }
+        return;
+    }
+    if (p1 & 1u) {
+        /* A publisher killed inside its odd sequence window leaves pseq odd
+         * forever, so the p1==m_lastPseq branch above never runs. During a
+         * live publication running stays 1, so a cleared running flag here is
+         * already a stop; otherwise the same odd value seen on two polls in a
+         * row means the publisher is gone. */
+        if (m_running && !m_sh->running) {
+            m_stuckOdd = 0;
+            clearMeters();
+            return;
+        }
+        if (p1 != m_stuckOdd) { m_stuckOdd = p1; return; }
+        m_stuckOdd = 0;
+        if (m_running) clearMeters();
+        return;
+    }
+    m_stuckOdd = 0;
     __atomic_thread_fence(__ATOMIC_ACQUIRE);
     const int running = m_sh->running;
     const unsigned long long frames = m_sh->frames;

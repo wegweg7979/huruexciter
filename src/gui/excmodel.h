@@ -91,7 +91,8 @@ public:
     QString input() const
     {
         const int i = m_inputRaws.indexOf(m_inputRaw);
-        return i >= 0 ? m_inputLabels.value(i) : m_inputRaw;
+        if (i >= 0) return m_inputLabels.value(i);
+        return m_inputRaw.isEmpty() ? QStringLiteral("(unset)") : m_inputRaw;
     }
     QString output() const
     {
@@ -187,12 +188,14 @@ private:
     QTimer m_poll;
     bool m_running = false;
     unsigned m_lastPseq = 0;
+    unsigned m_stuckOdd = 0;
     unsigned long long m_lastFrames = 0;
     float m_level_db[HX_METER_COUNT][HX_MAX_CH];
     float m_peak_db[HX_METER_COUNT][HX_MAX_CH];
 
     ExcEngine *m_engine = nullptr;
     bool m_playing = false;
+    bool m_engineFailed = false;
     QString m_source;
     QString m_status;
     bool m_demo = false;
@@ -201,6 +204,8 @@ private:
     QTimer m_chainPoll;
     bool m_chainOn = false;
     bool m_chainBusy = false;
+    bool m_chainRetryPending = false;
+    bool m_chainStatusRetryPending = false;
     bool m_chainBypassed = false;
     bool m_racked = false;
     int m_rackSlot = -1;

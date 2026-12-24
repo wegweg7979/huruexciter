@@ -13,6 +13,7 @@
 
 #include "excmodel.h"
 #include "huruexciter_shared.h"
+#include "theme.h"
 
 class GuiTests : public QObject
 {
@@ -27,7 +28,15 @@ private slots:
     void presetRoundTrip();
     void sharedRoundTrip();
     void engineTestSource();
+    void playerArgsReadStdin();
+    void playerExitReportsFailure();
+    void decoderStallReportsFailure();
     void engineFileSource();
+    void engineShortReads();
+    void invalidSourceStopsPlayback();
+    void statusCommandIsReadOnly();
+    void themeWatcherReloads();
+    void pollStaleRunning();
     void chainToggleDryRun();
     void rackedLocksRouting();
 
@@ -220,6 +229,104 @@ void GuiTests::engineTestSource()
     QTRY_VERIFY_WITH_TIMEOUT(!exc.engineRunning(), 3000);
 }
 
+void GuiTests::playerArgsReadStdin()
+{
+    /* The production paplay argument list must not pass "-" as a file: on
+     * modern PipeWire PulseAudio paplay treats it as a literal path, fails
+     * "open(): No such file or directory" and the preview engine stops
+     * immediately. Hold out the test hook and intercept the real paplay. */
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + QStringLiteral("/bin");
+    QVERIFY(QDir().mkpath(bin));
+    const QString argsFile = m_tmp->path() + QStringLiteral("/paplay.args");
+    QFile s(bin + QStringLiteral("/paplay"));
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    s.write("#!/bin/sh\n"
+            "printf '%s\\n' \"$@\" > \"$HX_PA_ARGS\"\n"
+            "cat > /dev/null\n");
+    s.close();
+    QVERIFY(QFile::setPermissions(bin + QStringLiteral("/paplay"),
+                                  s.permissions() | QFileDevice::ExeOwner));
+    qputenv("PATH", (bin + QStringLiteral(":") + QString::fromLocal8Bit(oldPath)).toUtf8());
+    qputenv("HX_PA_ARGS", argsFile.toUtf8());
+    qunsetenv("HURUEXCITER_PLAYER");
+
+    ExcModel exc;
+    exc.play();
+    QVERIFY(exc.playing());
+    QTRY_VERIFY_WITH_TIMEOUT(exc.engineRunning(), 3000);
+    QTRY_VERIFY_WITH_TIMEOUT(QFileInfo::exists(argsFile), 3000);
+    QFile af(argsFile);
+    QVERIFY(af.open(QIODevice::ReadOnly));
+    const QStringList args = QString::fromLocal8Bit(af.readAll())
+                                 .split(QLatin1Char('\n'), Qt::SkipEmptyParts);
+    QVERIFY2(!args.contains(QStringLiteral("-")),
+             qPrintable(QStringLiteral("paplay got trailing '-': %1").arg(args.join(QLatin1Char(' ')))));
+    QVERIFY(args.contains(QStringLiteral("--raw")));
+    QVERIFY(args.contains(QStringLiteral("--format=float32le")));
+    QVERIFY(args.contains(QStringLiteral("--channels=2")));
+    exc.stop();
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.engineRunning(), 3000);
+
+    qputenv("PATH", oldPath);
+    qunsetenv("HX_PA_ARGS");
+    qputenv("HURUEXCITER_PLAYER", "null");
+}
+
+void GuiTests::playerExitReportsFailure()
+{
+    /* A dying output child must end preview cleanly with a status message,
+     * not take the GUI down with SIGPIPE or leave playing stuck on. */
+    const QString player = m_tmp->path() + QStringLiteral("/dead-player");
+    QFile s(player);
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    s.write("#!/bin/sh\nsleep 0.05\necho boom >&2\nexit 1\n");
+    s.close();
+    QVERIFY(QFile::setPermissions(player, s.permissions() | QFileDevice::ExeOwner));
+    /* Use the custom-player hook for this test; ExcEngine sends no arguments
+     * to HURUEXCITER_PLAYER, so the script is the output sink. */
+    qputenv("HURUEXCITER_PLAYER", player.toUtf8());
+    ExcModel exc;
+    exc.play();
+    QVERIFY(exc.playing());
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.playing(), 5000);
+    QTRY_VERIFY_WITH_TIMEOUT(exc.status().contains(QStringLiteral("playback failed")), 3000);
+    QVERIFY(exc.status().contains(QStringLiteral("playback failed")));
+    QVERIFY(!exc.engineRunning());
+    qputenv("HURUEXCITER_PLAYER", "null");
+}
+
+void GuiTests::decoderStallReportsFailure()
+{
+    /* A decoder that stays alive (Running) but produces no audio — e.g.
+     * after a chain restart took the input away mid-decode — must end
+     * playback with a visible failure instead of spinning forever in
+     * readBlockFromDecoder with `playing` stuck and no status. */
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + QStringLiteral("/bin");
+    QVERIFY(QDir().mkpath(bin));
+    QFile s(bin + QStringLiteral("/ffmpeg"));
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    s.write("#!/bin/sh\n"
+            "sleep 30\n");
+    s.close();
+    QVERIFY(QFile::setPermissions(bin + QStringLiteral("/ffmpeg"),
+                                  s.permissions() | QFileDevice::ExeOwner));
+    qputenv("PATH", (bin + QStringLiteral(":") + QString::fromLocal8Bit(oldPath)).toUtf8());
+
+    ExcModel exc;
+    exc.setSourceFile(m_tmp->path() + QStringLiteral("/song.wav"));
+    exc.play();
+    QVERIFY(exc.playing());
+    /* ~3 s stall budget + teardown: must give up well inside 8 s. */
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.playing(), 8000);
+    QVERIFY2(exc.status().contains(QStringLiteral("playback failed")),
+             qPrintable(exc.status()));
+    QVERIFY(!exc.engineRunning());
+
+    qputenv("PATH", oldPath);
+}
+
 void GuiTests::engineFileSource()
 {
     const QString raw = m_tmp->path() + "/in.raw";
@@ -244,6 +351,168 @@ void GuiTests::engineFileSource()
     QVERIFY(exc.levelOutL() > -60.0);
     exc.stop();
     QTRY_VERIFY_WITH_TIMEOUT(!exc.engineRunning(), 3000);
+}
+
+void GuiTests::engineShortReads()
+{
+    const QString raw = m_tmp->path() + QStringLiteral("/short.raw");
+    QFile f(raw);
+    QVERIFY(f.open(QIODevice::WriteOnly));
+    for (int i = 0; i < 1024; ++i) {
+        const float v = 0.2f * sinf(2.0f * 3.14159265f * 1000.0f * i / 48000.0f);
+        f.write(reinterpret_cast<const char *>(&v), sizeof(v));
+        f.write(reinterpret_cast<const char *>(&v), sizeof(v));
+    }
+    f.close();
+
+    const QByteArray oldPath = qgetenv("PATH");
+    const QString bin = m_tmp->path() + QStringLiteral("/bin");
+    QVERIFY(QDir().mkpath(bin));
+    QFile s(bin + QStringLiteral("/ffmpeg"));
+    QVERIFY(s.open(QIODevice::WriteOnly));
+    s.write("#!/bin/sh\n"
+            "while :; do\n"
+            "  dd if=\"$HX_FAKE_RAW\" of=/dev/stdout bs=1000 count=1 status=none\n"
+            "  sleep 0.01\n"
+            "done\n");
+    s.close();
+    QVERIFY(QFile::setPermissions(bin + QStringLiteral("/ffmpeg"),
+                                  s.permissions() | QFileDevice::ExeOwner));
+    qputenv("PATH", (bin + QStringLiteral(":") + QString::fromLocal8Bit(oldPath)).toUtf8());
+    qputenv("HX_FAKE_RAW", raw.toUtf8());
+
+    ExcModel exc;
+    exc.setSourceFile(m_tmp->path() + QStringLiteral("/song.wav"));
+    exc.play();
+    QTRY_VERIFY_WITH_TIMEOUT(exc.engineRunning(), 4000);
+    /* 0.2 amplitude sine -> -16.99 dBFS; a short-read overrun garbles it */
+    QTRY_VERIFY_WITH_TIMEOUT(exc.levelInL() > -20.0 && exc.levelInL() < -14.0, 5000);
+    exc.stop();
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.engineRunning(), 3000);
+
+    qputenv("PATH", oldPath);
+    qunsetenv("HX_FAKE_RAW");
+}
+
+void GuiTests::invalidSourceStopsPlayback()
+{
+    ExcModel exc;
+    exc.setSourceFile(m_tmp->path() + "/does-not-exist.wav");
+    exc.play();
+    QVERIFY(exc.playing());
+    QTRY_VERIFY_WITH_TIMEOUT(!exc.playing(), 5000);
+    QVERIFY2(exc.status().contains(QStringLiteral("failed")), qPrintable(exc.status()));
+    QVERIFY(!exc.engineRunning());
+}
+
+void GuiTests::statusCommandIsReadOnly()
+{
+    char path[512];
+    QVERIFY(hx_shared_default_path(path, sizeof(path)) == 0);
+    HxShared *sh = hx_shared_open(path, 1);
+    QVERIFY(sh);
+    HxPreset p = factoryPreset();
+    p.mode = HX_MODE_AX;
+    p.ax_mix = 1.25f;
+    p.output_db = 6.5f;
+    p.noise = 8.0f;
+    p.mains_hz = 60;
+    hx_shared_write_params(sh, &p);
+    hx_shared_close(sh);
+
+    QProcess proc;
+    proc.start(QCoreApplication::applicationDirPath() + QStringLiteral("/huruexciter-gui"),
+               QStringList{QStringLiteral("--status")});
+    QVERIFY(proc.waitForFinished(5000));
+    QCOMPARE(proc.exitCode(), 0);
+    const QString out = QString::fromLocal8Bit(proc.readAllStandardOutput());
+    QVERIFY2(out.contains(QStringLiteral("mode ax")), qPrintable(out));
+    QVERIFY2(out.contains(QStringLiteral("preset custom")), qPrintable(out));
+
+    sh = hx_shared_open(path, 0);
+    QVERIFY(sh);
+    HxPreset got;
+    QVERIFY(hx_shared_read_params(sh, &got));
+    hx_shared_close(sh);
+    QCOMPARE(got.mode, (int)HX_MODE_AX);
+    QCOMPARE(got.mains_hz, 60);
+    QVERIFY(qAbs(got.ax_mix - 1.25f) < 1e-4);
+    QVERIFY(qAbs(got.output_db - 6.5f) < 1e-4);
+    QVERIFY(qAbs(got.noise - 8.0f) < 1e-4);
+}
+
+void GuiTests::themeWatcherReloads()
+{
+    const QString dirPath = m_tmp->path() + QStringLiteral("/theme");
+    QVERIFY(QDir().mkpath(dirPath));
+    const auto writeColors = [&dirPath](const char *accent) {
+        QFile f(dirPath + QStringLiteral("/colors.toml"));
+        QVERIFY(f.open(QIODevice::WriteOnly | QIODevice::Truncate));
+        f.write(QStringLiteral("accent = \"%1\"\nbackground = \"#010203\"\n")
+                    .arg(QString::fromLatin1(accent)).toUtf8());
+        f.close();
+    };
+    writeColors("#112233");
+    Theme theme(dirPath);
+    QCOMPARE(theme.accent(), QStringLiteral("#112233"));
+    writeColors("#445566");
+    QTRY_COMPARE_WITH_TIMEOUT(theme.accent(), QStringLiteral("#445566"), 3000);
+}
+
+void GuiTests::pollStaleRunning()
+{
+    ExcModel exc;
+    HxShared *sh = exc.shared();
+    QVERIFY(sh);
+    const auto publishLive = [sh](unsigned at) {
+        __atomic_store_n(&sh->pseq, at + 1, __ATOMIC_RELEASE);
+        sh->running = 1;
+        for (int c = 0; c < HX_MAX_CH; ++c) {
+            sh->in_level_db[c] = -12.0f;
+            sh->out_level_db[c] = -12.0f;
+            sh->ax_level_db[c] = -24.0f;
+            sh->in_peak_db[c] = -6.0f;
+            sh->out_peak_db[c] = -6.0f;
+            sh->ax_peak_db[c] = -18.0f;
+        }
+        __atomic_store_n(&sh->pseq, at + 2, __ATOMIC_RELEASE);
+    };
+
+    unsigned base = __atomic_load_n(&sh->pseq, __ATOMIC_RELAXED) & ~1u;
+    publishLive(base);
+    QVERIFY(QMetaObject::invokeMethod(&exc, "poll", Qt::DirectConnection));
+    QVERIFY(exc.engineRunning());
+    QVERIFY(qAbs(exc.levelInL() + 12.0) < 0.01);
+
+    /* Publisher clears running without a final pseq bump. */
+    sh->running = 0;
+    QVERIFY(QMetaObject::invokeMethod(&exc, "poll", Qt::DirectConnection));
+    QVERIFY(!exc.engineRunning());
+    QVERIFY(qAbs(exc.levelInL() + 120.0) < 0.01);
+
+    /* Live again, then a publisher killed inside the odd seqlock window. */
+    base = __atomic_load_n(&sh->pseq, __ATOMIC_RELAXED) & ~1u;
+    publishLive(base);
+    QVERIFY(QMetaObject::invokeMethod(&exc, "poll", Qt::DirectConnection));
+    QVERIFY(exc.engineRunning());
+    __atomic_store_n(&sh->pseq, base + 3, __ATOMIC_RELEASE);
+    QVERIFY(QMetaObject::invokeMethod(&exc, "poll", Qt::DirectConnection));
+    QVERIFY(exc.engineRunning()); /* first sighting just records the odd value */
+    QVERIFY(QMetaObject::invokeMethod(&exc, "poll", Qt::DirectConnection));
+    QVERIFY(!exc.engineRunning());
+    QVERIFY(qAbs(exc.levelInL() + 120.0) < 0.01);
+
+    /* Odd pseq with running already cleared: stop is immediate, not
+     * after the two-consecutive-poll wait below. */
+    base = __atomic_load_n(&sh->pseq, __ATOMIC_RELAXED) & ~1u;
+    publishLive(base);
+    QVERIFY(QMetaObject::invokeMethod(&exc, "poll", Qt::DirectConnection));
+    QVERIFY(exc.engineRunning());
+    sh->running = 0;
+    __atomic_store_n(&sh->pseq, base + 3, __ATOMIC_RELEASE);
+    QVERIFY(QMetaObject::invokeMethod(&exc, "poll", Qt::DirectConnection));
+    QVERIFY(!exc.engineRunning());
+    QVERIFY(qAbs(exc.levelInL() + 120.0) < 0.01);
 }
 
 void GuiTests::chainToggleDryRun()

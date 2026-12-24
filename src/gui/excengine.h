@@ -19,7 +19,11 @@ public:
     void setSourceFile(const QString &path) { m_source = path; }
     QString sourceFile() const { return m_source; }
     bool sourceIsFile() const { return !m_source.isEmpty(); }
+    void resetStop() { m_stop = false; }
     void stopEngine();
+
+signals:
+    void playbackError(const QString &message);
 
 protected:
     void run() override;

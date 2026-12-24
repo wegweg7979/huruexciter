@@ -181,19 +181,22 @@ int hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn)
 
 int hx_preset_path(const char *name, char *buf, size_t n)
 {
+    if (!name || !buf || n == 0 || !*name) return -1;
     if (strchr(name, '/')) {
-        snprintf(buf, n, "%s", name);
+        if (snprintf(buf, n, "%s", name) >= (int)n) return -1;
         return 0;
     }
-    snprintf(buf, n, "presets/%s.exc", name);
+    if (snprintf(buf, n, "presets/%s.exc", name) >= (int)n) return -1;
     FILE *f = fopen(buf, "r");
     if (f) { fclose(f); return 0; }
     const char *xdg = getenv("XDG_CONFIG_HOME");
+    int w;
     if (xdg && *xdg)
-        snprintf(buf, n, "%s/huruexciter/presets/%s.exc", xdg, name);
+        w = snprintf(buf, n, "%s/huruexciter/presets/%s.exc", xdg, name);
     else
-        snprintf(buf, n, "%s/.config/huruexciter/presets/%s.exc",
-                 getenv("HOME") ? getenv("HOME") : ".", name);
+        w = snprintf(buf, n, "%s/.config/huruexciter/presets/%s.exc",
+                     getenv("HOME") ? getenv("HOME") : ".", name);
+    if (w < 0 || w >= (int)n) return -1;
     f = fopen(buf, "r");
     if (f) { fclose(f); return 0; }
     return -1;

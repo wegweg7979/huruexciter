@@ -4,6 +4,7 @@
 #include <QProcessEnvironment>
 
 #include <cmath>
+#include <csignal>
 #include <cstring>
 
 #include "huruexciter_dsp.h"
@@ -43,27 +44,50 @@ void ExcEngine::stopEngine()
     m_stop = true;
     if (isRunning()) {
         wait(2000);
-        if (isRunning()) terminate();
+        if (isRunning()) {
+            terminate();
+            wait(500);
+        }
     }
 }
 
 void ExcEngine::run()
 {
-    m_stop = false;
+    if (m_stop) return;
+    std::signal(SIGPIPE, SIG_IGN);
     char path[512];
     HxShared *sh = nullptr;
     if (hx_shared_default_path(path, sizeof(path)) == 0)
         sh = hx_shared_open(path, 1);
 
+    auto stopPublishing = [&]() {
+        if (!sh) return;
+        unsigned ps = __atomic_load_n(&sh->pseq, __ATOMIC_RELAXED);
+        __atomic_store_n(&sh->pseq, ps + 1, __ATOMIC_RELEASE);
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        sh->running = 0;
+        __atomic_thread_fence(__ATOMIC_SEQ_CST);
+        __atomic_store_n(&sh->pseq, ps + 2, __ATOMIC_RELEASE);
+        hx_shared_close(sh);
+        sh = nullptr;
+    };
+
     HxState st;
-    hx_init(&st, kFs, kCh);
+    if (hx_init(&st, kFs, kCh) != 0) {
+        stopPublishing();
+        emit playbackError(QStringLiteral("DSP init failed"));
+        return;
+    }
     HxPreset cur;
     hx_preset_default(&cur);
     unsigned lastSeq = 0;
-    if (sh && hx_shared_initialised(sh)) {
-        if (hx_shared_read_params(sh, &cur)) {
+    if (sh) {
+        /* Sequence before the snapshot, so an update racing this initial
+         * read is not mistaken for already-applied on the next block. */
+        unsigned s = __atomic_load_n(&sh->seq, __ATOMIC_ACQUIRE);
+        if (!(s & 1u) && hx_shared_read_params(sh, &cur)) {
             hx_apply(&st, &cur);
-            lastSeq = __atomic_load_n(&sh->seq, __ATOMIC_ACQUIRE);
+            lastSeq = s;
         }
     }
 
@@ -81,7 +105,8 @@ void ExcEngine::run()
                               QStringLiteral("-ac"), QStringLiteral("2"),
                               QStringLiteral("-ar"), QString::number(kFs), QStringLiteral("-")});
         if (!dec.waitForStarted(3000)) {
-            if (sh) hx_shared_close(sh);
+            stopPublishing();
+            emit playbackError(QStringLiteral("could not start ffmpeg (is it installed?)"));
             return;
         }
     }
@@ -97,14 +122,22 @@ void ExcEngine::run()
                          QStringLiteral("--rate=%1").arg(kFs),
                          QStringLiteral("--channels=2"),
                          QStringLiteral("--latency-msec=80"),
-                         QStringLiteral("--stream-name=huruexciter-gui"),
-                         QStringLiteral("-")};
+                         QStringLiteral("--stream-name=huruexciter-gui")};
+        /* No trailing "-": paplay treats it as a literal filename on modern
+         * PipeWire/PulseAudio and dies with "open(): No such file or
+         * directory" before reading stdin. With no file argument it reads
+         * raw audio from stdin as intended. */
         if (!playerEnv.isEmpty()) { /* test hook: a custom writer, no arguments */
             prog = playerEnv;
             args.clear();
         }
         play.start(prog, args);
-        play.waitForStarted(3000);
+        if (!play.waitForStarted(3000)) {
+            if (useFile) { dec.kill(); dec.waitForFinished(500); }
+            stopPublishing();
+            emit playbackError(QStringLiteral("could not start %1").arg(prog));
+            return;
+        }
     }
 
     HxSpec specIn, specOut;
@@ -116,33 +149,38 @@ void ExcEngine::run()
     float block[kBlock * kCh];
     float inMono[kBlock], outMono[kBlock];
     unsigned long long totalFrames = 0;
+    bool stallDetected = false;
     Pink pink[2];
     unsigned rng = 0x1234567u;
     QByteArray pending;
-    int blockPos = 0;
 
     auto readBlockFromDecoder = [&]() -> bool {
-        blockPos = 0;
-        while (blockPos < kBlock) {
-            const int needBytes = (kBlock - blockPos) * kCh * (int)sizeof(float);
-            if (pending.size() < needBytes) {
-                QByteArray chunk = dec.read((qint64)needBytes);
-                if (chunk.isEmpty()) {
-                    if (dec.state() == QProcess::NotRunning && pending.isEmpty())
-                        return false;
-                    if (!dec.waitForReadyRead(1000) && dec.state() == QProcess::NotRunning)
-                        return false;
-                    chunk = dec.read((qint64)needBytes);
-                    if (chunk.isEmpty()) continue;
+        /* Pipes deliver arbitrary sizes: accumulate until a full block is
+         * buffered before copying (a short read must never overrun pending).
+         * A decoder that stays Running but starves (e.g. a chain restart
+         * took the audio away mid-decode) must fail visibly instead of
+         * spinning here forever with `playing` stuck and no status. */
+        const int needBytes = kBlock * kCh * (int)sizeof(float);
+        int stallMs = 0;
+        while (pending.size() < needBytes) {
+            QByteArray chunk = dec.read(needBytes - pending.size());
+            if (chunk.isEmpty()) {
+                if (m_stop) return false;
+                if (dec.state() == QProcess::NotRunning) return false;
+                if (!dec.waitForReadyRead(100)) {
+                    /* ~3 s of silence from a still-Running decoder = wedged. */
+                    if (++stallMs >= 30) { stallDetected = true; return false; }
+                    continue;
                 }
-                pending.append(chunk);
+                stallMs = 0;
+                chunk = dec.read(needBytes - pending.size());
+                if (chunk.isEmpty()) continue;
             }
-            const int take = (kBlock - blockPos) * kCh * (int)sizeof(float);
-            std::memcpy(reinterpret_cast<float *>(block) + blockPos * kCh,
-                        pending.constData(), (size_t)take);
-            pending.remove(0, take);
-            blockPos = kBlock;
+            stallMs = 0;
+            pending.append(chunk);
         }
+        std::memcpy(block, pending.constData(), (size_t)needBytes);
+        pending.remove(0, needBytes);
         return true;
     };
 
@@ -203,26 +241,37 @@ void ExcEngine::run()
         // ---- output (blocking write paces the loop) ----
         if (!nullOut) {
             if (play.state() != QProcess::Running) break;
-            play.write(reinterpret_cast<const char *>(block), (qint64)kBlock * kCh * 4);
-            play.waitForBytesWritten(200);
+            const qint64 bytes = (qint64)kBlock * kCh * 4;
+            if (play.write(reinterpret_cast<const char *>(block), bytes) < 0) break;
+            if (!play.waitForBytesWritten(200) && play.state() != QProcess::Running) break;
+        }
+    }
+
+    QString failText;
+    if (!m_stop) {
+        if (useFile && (dec.state() == QProcess::NotRunning || stallDetected)) {
+            const QString err = QString::fromLocal8Bit(dec.readAllStandardError()).trimmed();
+            const QString last = err.section(QLatin1Char('\n'), -1).trimmed();
+            failText = last.isEmpty()
+                ? QStringLiteral("could not decode %1").arg(m_source)
+                : QStringLiteral("could not decode %1: %2").arg(m_source, last);
+        } else {
+            const QString err = QString::fromLocal8Bit(play.readAllStandardError()).trimmed();
+            const QString last = err.section(QLatin1Char('\n'), -1).trimmed();
+            failText = last.isEmpty()
+                ? QStringLiteral("audio output stopped")
+                : QStringLiteral("audio output stopped: %1").arg(last);
         }
     }
 
     if (useFile) {
-        dec.kill();
+        if (dec.state() != QProcess::NotRunning) dec.kill();
         dec.waitForFinished(500);
     }
     if (!nullOut) {
         play.closeWriteChannel();
         if (!play.waitForFinished(500)) play.kill();
     }
-    if (sh) {
-        unsigned ps = __atomic_load_n(&sh->pseq, __ATOMIC_RELAXED);
-        __atomic_store_n(&sh->pseq, ps + 1, __ATOMIC_RELEASE);
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        sh->running = 0;
-        __atomic_thread_fence(__ATOMIC_SEQ_CST);
-        __atomic_store_n(&sh->pseq, ps + 2, __ATOMIC_RELEASE);
-        hx_shared_close(sh);
-    }
+    stopPublishing();
+    if (!failText.isEmpty()) emit playbackError(failText);
 }

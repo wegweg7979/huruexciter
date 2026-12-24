@@ -67,8 +67,18 @@ Item {
             ctx.strokeStyle = theme.lighterBackground
             ctx.beginPath(); ctx.arc(cx, cy, r - 4, start, end); ctx.stroke()
             ctx.strokeStyle = theme.accent
-            ctx.beginPath(); ctx.moveTo(cx + Math.cos(start) * (r - 4), cy + Math.sin(start) * (r - 4))
-            ctx.lineTo(cx + Math.cos(cur) * (r - 4), cy + Math.sin(cur) * (r - 4)); ctx.stroke()
+            /* Follow the ring to the selected detent (a chord from start to
+             * cur cuts straight through the dial and looks like a stray
+             * pointer). */
+            if (cur > start + 1e-6) {
+                ctx.beginPath(); ctx.arc(cx, cy, r - 4, start, cur); ctx.stroke()
+            } else {
+                ctx.beginPath()
+                ctx.arc(cx + Math.cos(start) * (r - 4), cy + Math.sin(start) * (r - 4),
+                        2.0, 0, Math.PI * 2)
+                ctx.fillStyle = theme.accent
+                ctx.fill()
+            }
             // position dots
             for (let i = 0; i < n; ++i) {
                 const a = start + (end - start) * (n > 1 ? i / (n - 1) : 0.5)
@@ -99,14 +109,44 @@ Item {
             function onChanged() { dial.requestPaint() }
         }
         MouseArea {
+            objectName: root.objectName !== "" ? root.objectName + "Dial" : ""
             anchors.fill: parent
             cursorShape: Qt.PointingHandCursor
+            property real pressY: 0
+            property int pressIndex: 0
+            property bool dragged: false
+
+            onPressed: function(mouse) {
+                pressY = mouse.y
+                pressIndex = root.currentIndex
+                dragged = false
+                mouse.accepted = true
+            }
+            onPositionChanged: function(mouse) {
+                if (!pressed || root.options.length < 2) return
+                const delta = pressY - mouse.y
+                if (!dragged && Math.abs(delta) < 10) return
+                const n = root.options.length
+                let idx = (pressIndex + Math.round(delta / 26)) % n
+                if (idx < 0) idx += n
+                /* Only a drag that actually picked a new detent suppresses
+                 * the release click; a sub-threshold wiggle falls through
+                 * to the normal click-to-advance. */
+                if (idx !== root.currentIndex) {
+                    dragged = true
+                    root.pick(idx)
+                }
+            }
             onClicked: {
+                /* A drag already turned the selector; don't also advance it
+                 * by one on the release click. */
+                if (dragged) { dragged = false; return }
                 if (root.options.length > 0)
                     root.pick((root.currentIndex + 1) % root.options.length)
             }
             onWheel: function(wheel) {
-                if (root.options.length < 2) return
+                if (root.options.length < 2 || wheel.angleDelta.y === 0) return
+                wheel.accepted = true
                 const d = wheel.angleDelta.y > 0 ? 1 : -1
                 root.pick((root.currentIndex + d + root.options.length) % root.options.length)
             }

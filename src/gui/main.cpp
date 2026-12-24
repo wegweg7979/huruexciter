@@ -7,6 +7,8 @@
 //   huruexciter-gui --demo              (with --shot) seed a preset + synthetic meter levels
 //   huruexciter-gui --status            one line of state
 #include <QCoreApplication>
+#include <QDir>
+#include <QFileInfo>
 #include <QGuiApplication>
 #include <QLocalServer>
 #include <QLocalSocket>
@@ -17,6 +19,8 @@
 #include <QTextStream>
 #include <QTimer>
 
+#include <cmath>
+#include <csignal>
 #include <unistd.h>
 
 #include "excmodel.h"
@@ -85,10 +89,47 @@ bool raiseRunningInstance(const QString &path)
     return true;
 }
 
+bool presetMatches(const HxPreset &a, const HxPreset &b)
+{
+    const auto close = [](float x, float y) { return std::fabs((double)x - (double)y) <= 1e-3; };
+    return a.mode == b.mode && a.meter == b.meter && a.mains_hz == b.mains_hz &&
+           a.oversample == b.oversample &&
+           close(a.input_db, b.input_db) && close(a.ax_mix, b.ax_mix) &&
+           close(a.output_db, b.output_db) && close(a.noise, b.noise) &&
+           close(a.hp_hz, b.hp_hz) && close(a.drive_db, b.drive_db) &&
+           close(a.bias, b.bias) && close(a.thresh_db, b.thresh_db) &&
+           close(a.phase_hz, b.phase_hz);
+}
+
+QString presetNameFor(const HxPreset &p)
+{
+    QStringList dirs;
+    dirs << QStringLiteral(HURUEXCITER_SOURCE_DIR "/presets");
+    QString base = qEnvironmentVariable("XDG_CONFIG_HOME");
+    if (base.isEmpty()) base = QDir::homePath() + QStringLiteral("/.config");
+    dirs << base + QStringLiteral("/huruexciter/presets");
+    for (const QString &d : dirs) {
+        const QFileInfoList files =
+            QDir(d).entryInfoList(QStringList{QStringLiteral("*.exc")}, QDir::Files);
+        for (const QFileInfo &fi : files) {
+            HxPreset q;
+            char err[128];
+            if (hx_preset_parse_file(fi.absoluteFilePath().toLocal8Bit().constData(),
+                                     &q, err, sizeof(err)) == 0 &&
+                presetMatches(p, q))
+                return fi.completeBaseName();
+        }
+    }
+    return {};
+}
+
 }  // namespace
 
 int main(int argc, char *argv[])
 {
+    /* A dead child reader (paplay/ffmpeg) must never terminate the window
+     * with SIGPIPE; writes fail with EPIPE and the engine reports normally. */
+    std::signal(SIGPIPE, SIG_IGN);
     const Options options = parseOptions(argc, argv);
     if (options.help || options.unknown) {
         QCoreApplication app(argc, argv);
@@ -104,12 +145,51 @@ int main(int argc, char *argv[])
     }
     if (options.status) {
         QCoreApplication app(argc, argv);
-        ExcModel exc;
+        char path[512] = {0};
+        QString sharedPath;
+        HxPreset p;
+        hx_preset_default(&p);
+        bool live = false;
+        int running = 0;
+        if (hx_shared_default_path(path, sizeof(path)) == 0) {
+            sharedPath = QString::fromLocal8Bit(path);
+            if (::access(path, R_OK) == 0) {
+                /* Read-only: `--status` must never create or overwrite the
+                 * live shared preset (constructing ExcModel used to write
+                 * the startup preset over a running chain's settings). */
+                HxShared *sh = hx_shared_open(path, 0);
+                if (sh) {
+                    HxPreset got;
+                    if (hx_shared_read_params(sh, &got)) {
+                        p = got;
+                        running = sh->running;
+                        live = true;
+                    }
+                    hx_shared_close(sh);
+                }
+            }
+        }
+        QString name;
+        if (live) {
+            name = presetNameFor(p);
+        } else {
+            /* Nothing live yet: report what the window would start with. */
+            char presetPath[600];
+            if (hx_preset_path("vocal", presetPath, sizeof(presetPath)) == 0) {
+                HxPreset vp;
+                char err[128];
+                if (hx_preset_parse_file(presetPath, &vp, err, sizeof(err)) == 0) {
+                    p = vp;
+                    name = QStringLiteral("vocal");
+                }
+            }
+            if (name.isEmpty()) name = presetNameFor(p);
+        }
         QTextStream out(stdout);
-        out << "mode " << exc.modeName()
-            << " · preset " << (exc.loadedPreset().isEmpty() ? "custom" : exc.loadedPreset())
-            << " · engine " << (exc.engineRunning() ? "live" : "idle")
-            << " · shared " << exc.sharedPath() << '\n';
+        out << "mode " << hx_mode_name(p.mode)
+            << " · preset " << (name.isEmpty() ? QStringLiteral("custom") : name)
+            << " · engine " << (running ? "live" : "idle")
+            << " · shared " << sharedPath << '\n';
         out.flush();
         return 0;
     }

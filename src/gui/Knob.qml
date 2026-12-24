@@ -79,7 +79,7 @@ Item {
         onPaint: {
             const ctx = getContext("2d")
             ctx.reset()
-            const cx = width / 2, cy = height / 2, r = width / 2 - 6
+            const cx = width / 2, cy = height / 2, r = width / 2 - 7
             const start = (-135 - 90) * Math.PI / 180
             const end = (135 - 90) * Math.PI / 180
             const cur = (knob.angle - 90) * Math.PI / 180
@@ -119,6 +119,10 @@ Item {
             function onFractionChanged() { dial.requestPaint() }
             function onEnabledFlagChanged() { dial.requestPaint() }
         }
+        Connections {
+            target: theme
+            function onChanged() { dial.requestPaint() }
+        }
     }
 
     Text {
@@ -150,11 +154,7 @@ Item {
     MouseArea {
         id: area
         objectName: knob.objectName !== "" ? knob.objectName + "Area" : ""
-        anchors.top: parent.top
-        anchors.topMargin: knob.label !== "" ? 16 : 0
-        anchors.horizontalCenter: parent.horizontalCenter
-        width: knob.dialSize
-        height: knob.dialSize
+        anchors.fill: parent
         hoverEnabled: true
         enabled: knob.enabledFlag && knob.editable
         cursorShape: (knob.enabledFlag && knob.editable) ? Qt.PointingHandCursor : Qt.ArrowCursor
@@ -163,23 +163,35 @@ Item {
         property real pressF: 0
         property bool editingNow: false
 
-        onPressed: function(mouse) { pressY = mouse.y; pressF = knob.fraction; editingNow = false }
+        function finishEdit() {
+            if (editingNow) { editingNow = false; knob.editEnded() }
+        }
+        onPressed: function(mouse) {
+            pressY = mouse.y
+            pressF = knob.fraction
+            editingNow = false
+            mouse.accepted = true
+        }
         onPositionChanged: function(mouse) {
             if (!pressed) return
             const f = Math.max(0, Math.min(1, pressF + (pressY - mouse.y) / 150))
             const v = knob.snap(knob.fromFraction(f))
-            if (v !== knob.value) {
+            /* Compare snapped values: C++ stores floats, so the raw binding
+             * double (e.g. 7.87 as 7.869999…) never equals the snapped JS
+             * number and would emit edited() on every pixel of movement. */
+            if (v !== knob.snap(knob.value)) {
                 if (!editingNow) { editingNow = true; knob.editStarted() }
                 knob.edited(v)
             }
         }
-        onReleased: function(mouse) {
-            if (editingNow) { editingNow = false; knob.editEnded() }
-        }
+        onReleased: finishEdit()
+        onCanceled: finishEdit()
         onWheel: function(wheel) {
+            if (wheel.angleDelta.y === 0) return
+            wheel.accepted = true
             const dir = wheel.angleDelta.y > 0 ? 1 : -1
             const v = knob.snap(knob.fromFraction(knob.fraction + dir * 0.01))
-            if (v !== knob.value) {
+            if (v !== knob.snap(knob.value)) {
                 knob.editStarted()
                 knob.edited(v)
                 knob.editEnded()
