@@ -171,8 +171,8 @@ int main(void)
     CHECK(access(missing, F_OK) != 0, "create=0 created the file");
     printf("ok  create=0 on missing returns NULL without creating\n");
 
-    /* 5. old-schema (HXE2, schema 2) file: backed up, reset to the new
-     * default preset (the stereo field grew HxPreset) */
+    /* 5. old-schema (HXE3, schema 3) file: backed up, reset to the new
+     * default preset (the bands/split_hz/hi_mix fields grew HxPreset) */
     {
         char path5[512];
         snprintf(path5, sizeof(path5), "/tmp/hx-life5-%d.shared", (int)getpid());
@@ -182,8 +182,8 @@ int main(void)
         if (fd >= 0) {
             HxShared old;
             memset(&old, 0, sizeof(old));
-            old.magic = 0x48584532u; /* "HXE2" */
-            old.schema = 2;
+            old.magic = 0x48584533u; /* "HXE3" */
+            old.schema = 3;
             old.preset = p; /* ax_mix 6.25 in the old layout */
             ssize_t wn = write(fd, &old, sizeof(old));
             CHECK(wn == (ssize_t)sizeof(old), "write old-schema file");
@@ -195,10 +195,13 @@ int main(void)
             HxPreset d;
             hx_preset_default(&d);
             CHECK(sh5->magic == HX_SHARED_MAGIC && sh5->schema == HX_SCHEMA &&
-                  sh5->preset.ax_mix == d.ax_mix && sh5->preset.stereo == d.stereo,
-                  "old-schema file reset to new defaults (schema %u, ax_mix %.2f)",
-                  sh5->schema, (double)sh5->preset.ax_mix);
-            printf("ok  old HXE2 file backed up and reset to HXE3 defaults\n");
+                  sh5->preset.ax_mix == d.ax_mix && sh5->preset.stereo == d.stereo &&
+                  sh5->preset.bands == d.bands && sh5->preset.split_hz == d.split_hz &&
+                  sh5->preset.hi_mix == d.hi_mix,
+                  "old-schema file reset to new defaults (schema %u, ax_mix %.2f, "
+                  "bands %d)", sh5->schema, (double)sh5->preset.ax_mix,
+                  sh5->preset.bands);
+            printf("ok  old HXE3 file backed up and reset to HXE4 defaults\n");
             hx_shared_close(sh5);
         }
         CHECK(count_backups(path5) == 1, "old-schema file was not backed up (%d)",

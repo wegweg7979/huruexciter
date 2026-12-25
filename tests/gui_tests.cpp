@@ -117,6 +117,28 @@ void GuiTests::defaultsAndClamping()
     badStereo.stereo = 99;
     exc.setRawPreset(badStereo);
     QCOMPARE(exc.rawPreset().stereo, (int)HX_STEREO_LR);
+
+    /* two-band tuning (no face control): the model keeps bands/split/hi_mix,
+     * defaults are bands=1 / 2500 Hz / 5.0, and the clamp sends invalid
+     * values back to those bounds */
+    QCOMPARE(exc.rawPreset().bands, 1);
+    QVERIFY(qAbs(exc.rawPreset().split_hz - 2500.0f) < 1e-3);
+    QVERIFY(qAbs(exc.rawPreset().hi_mix - 5.0f) < 1e-3);
+    HxPreset badBands = factoryPreset();
+    badBands.bands = 99;
+    badBands.split_hz = 99999.0f;
+    badBands.hi_mix = -1.0f;
+    exc.setRawPreset(badBands);
+    QCOMPARE(exc.rawPreset().bands, 1);
+    QCOMPARE(exc.rawPreset().split_hz, 10000.0f);
+    QCOMPARE(exc.rawPreset().hi_mix, 0.0f);
+    badBands.bands = 2;
+    badBands.split_hz = 100.0f;
+    badBands.hi_mix = 99.0f;
+    exc.setRawPreset(badBands);
+    QCOMPARE(exc.rawPreset().bands, 2);
+    QCOMPARE(exc.rawPreset().split_hz, 500.0f);
+    QCOMPARE(exc.rawPreset().hi_mix, 10.0f);
 }
 
 void GuiTests::undoRedo()
@@ -175,6 +197,9 @@ void GuiTests::presetRoundTrip()
     p.stereo = HX_STEREO_MS;
     p.bb = 6.5f;
     p.bb_freq = 140.0f;
+    p.bands = 2;
+    p.split_hz = 3200.0f;
+    p.hi_mix = 7.5f;
     p.meter = HX_METER_AX;
     exc.setRawPreset(p);
 
@@ -199,6 +224,9 @@ void GuiTests::presetRoundTrip()
     QVERIFY(qAbs(got.phase_hz - 1100.0f) < 1e-2);
     QVERIFY(qAbs(got.bb - 6.5f) < 1e-3);
     QVERIFY(qAbs(got.bb_freq - 140.0f) < 1e-2);
+    QCOMPARE(got.bands, 2);
+    QVERIFY(qAbs(got.split_hz - 3200.0f) < 1e-2);
+    QVERIFY(qAbs(got.hi_mix - 7.5f) < 1e-3);
 }
 
 void GuiTests::sharedRoundTrip()
@@ -210,6 +238,9 @@ void GuiTests::sharedRoundTrip()
     p.noise = 3.0f;
     p.mains_hz = 60;
     p.stereo = HX_STEREO_MS;
+    p.bands = 2;
+    p.split_hz = 1800.0f;
+    p.hi_mix = 3.25f;
     exc.setRawPreset(p);
     exc.setAxMix(5.5);
     HxShared *sh = exc.shared();
@@ -219,6 +250,9 @@ void GuiTests::sharedRoundTrip()
     QCOMPARE(got.mode, (int)HX_MODE_AX);
     QCOMPARE(got.mains_hz, 60);
     QCOMPARE(got.stereo, (int)HX_STEREO_MS);
+    QCOMPARE(got.bands, 2);
+    QVERIFY(qAbs(got.split_hz - 1800.0f) < 1e-3);
+    QVERIFY(qAbs(got.hi_mix - 3.25f) < 1e-3);
     QVERIFY(qAbs(got.ax_mix - 5.5f) < 1e-3);
     QVERIFY(qAbs(got.noise - 3.0f) < 1e-3);
 }

@@ -88,6 +88,9 @@ void hx_preset_default(HxPreset *p)
     p->stereo = HX_STEREO_LR;
     p->bb = 0.0f;
     p->bb_freq = 110.0f;
+    p->bands = 1;
+    p->split_hz = 2500.0f;
+    p->hi_mix = 5.0f;
 }
 
 void hx_preset_clamp(HxPreset *p)
@@ -111,6 +114,9 @@ void hx_preset_clamp(HxPreset *p)
         p->stereo = HX_STEREO_LR;
     p->bb = clampf(p->bb, 0.0f, 10.0f);
     p->bb_freq = clampf(p->bb_freq, 50.0f, 190.0f);
+    if (p->bands != 1 && p->bands != 2) p->bands = 1;
+    p->split_hz = clampf(p->split_hz, 500.0f, 10000.0f);
+    p->hi_mix = clampf(p->hi_mix, 0.0f, 10.0f);
 }
 
 static char *trim(char *s)
@@ -199,6 +205,12 @@ int hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn)
             p->bb = (float)atof(val);
         } else if (!strcmp(key, "bb_freq")) {
             p->bb_freq = (float)atof(val);
+        } else if (!strcmp(key, "bands")) {
+            p->bands = atoi(val);
+        } else if (!strcmp(key, "split") || !strcmp(key, "split_hz")) {
+            p->split_hz = (float)atof(val);
+        } else if (!strcmp(key, "hi_mix")) {
+            p->hi_mix = (float)atof(val);
         } else {
             if (err) snprintf(err, errn, "%s:%d: unknown key '%s'", path, lineno, key);
             fclose(f);
@@ -254,6 +266,9 @@ int hx_preset_save_file(const char *path, const HxPreset *p)
     fprintf(f, "stereo = %s\n", hx_stereo_name(p->stereo));
     fprintf(f, "bb = %.2f\n", (double)p->bb);
     fprintf(f, "bb_freq = %.1f\n", (double)p->bb_freq);
+    fprintf(f, "bands = %d\n", p->bands);
+    fprintf(f, "split = %.1f\n", (double)p->split_hz);
+    fprintf(f, "hi_mix = %.2f\n", (double)p->hi_mix);
     return fclose(f) == 0 ? 0 : -1;
 }
 
@@ -292,5 +307,11 @@ void hx_preset_print(const HxPreset *p, void (*out)(const char *line, void *ud),
     snprintf(line, sizeof(line), "bb = %.2f", (double)p->bb);
     out(line, ud);
     snprintf(line, sizeof(line), "bb_freq = %.1f", (double)p->bb_freq);
+    out(line, ud);
+    snprintf(line, sizeof(line), "bands = %d", p->bands);
+    out(line, ud);
+    snprintf(line, sizeof(line), "split = %.1f", (double)p->split_hz);
+    out(line, ud);
+    snprintf(line, sizeof(line), "hi_mix = %.2f", (double)p->hi_mix);
     out(line, ud);
 }

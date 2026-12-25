@@ -20,6 +20,13 @@
  * gain): tuneable low-pass -> resonant sustain / allpass phase shaper ->
  * compressor, mixed back after the mode blend. bb = 0 bypasses it.
  *
+ * Two-band mode (`bands = 2`, preset/CLI tuning): the exciter band h is
+ * split at split_hz by a complementary Linkwitz-Riley 4th-order crossover
+ * (two cascaded 2nd-order Butterworth LP/HP sections). Each sub-band runs
+ * its own gate and oversampled harmonic creator and gets its own harmonic
+ * amount (the low band uses ax_mix, the high band hi_mix). bands = 1 (the
+ * default) is the single-band path above, bit-identical.
+ *
  * Stereo mode (`stereo`, preset/CLI tuning, not on the hardware face):
  * LR (default) runs the path above per L/R channel. MS transforms each
  * frame to M = (L+R)/2, S = (L-R)/2, runs the whole exciter path
@@ -82,6 +89,9 @@ typedef struct {
     int stereo;          /* HxStereo: LR (0, default) or MS (1) */
     float bb;            /* Big Bottom amount (0..10, 0 = off) */
     float bb_freq;       /* Big Bottom low-pass tune (50..190 Hz) */
+    int bands;           /* exciter sub-bands: 1 (default) or 2 */
+    float split_hz;      /* two-band crossover frequency (500..10000 Hz) */
+    float hi_mix;        /* high-band harmonic amount (0..10, bands=2 only) */
 } HxPreset;
 
 /* ---- biquads ------------------------------------------------------------ */
@@ -115,6 +125,14 @@ typedef struct {
     HxHb up[3], dn[3];         /* oversampled shaper */
     HxDelay dry_dl;            /* dry delay line aligned to oversampler */
     HxDelay h_dl;              /* linear band delay line */
+    /* two-band (bands = 2) state: LR4 crossover sections and a complete
+     * gate/shaper/delay chain per sub-band (0 = low, 1 = high). This state
+     * is not advanced when bands = 1, so the single-band path above is
+     * bit-identical to a build without the mode. */
+    HxBqS xo_lp[2], xo_hp[2];
+    double gate_env2[2];
+    HxHb up2[2][3], dn2[2][3];
+    HxDelay h_dl2[2];
     uint32_t rng;              /* analog noise PRNG */
     float noise_lp;            /* hiss colouring one-pole */
     double hum_phase;          /* mains phase */
@@ -131,6 +149,7 @@ typedef struct {
     HxBqC hpf_tgt, ap_tgt;
     HxBqC bb_lp_c, bb_res_c, bb_ap_c;
     HxBqC bb_lp_tgt, bb_res_tgt, bb_ap_tgt;
+    HxBqC xo_lp_c, xo_hp_c; /* LR4 crossover sections (bands = 2 only) */
     int os_stages;
     double dry_lat;
     /* delay-line alignment: integer samples + fractional weights */

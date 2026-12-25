@@ -23,7 +23,7 @@ echo "== CLI overrides show up in print-config"
 ./huruexciter --print-config --preset vintage --mode ax --ax-mix 3.5 \
     --input-db -2 --output-db 1.5 --noise 4 --mains 60 --hp 900 \
     --drive 15 --bias 0.5 --thresh -38 --phase 1100 --oversample 2 \
-    --stereo ms --bb 7.5 --bb-freq 140 > "$tmp/ov.txt"
+    --stereo ms --bb 7.5 --bb-freq 140 --bands 2 --split 3000 --hi-mix 7.5 > "$tmp/ov.txt"
 grep -q '^mode = ax$' "$tmp/ov.txt" \
     && grep -q '^ax_mix = 3.50$' "$tmp/ov.txt" \
     && grep -q '^input = -2.00$' "$tmp/ov.txt" \
@@ -39,6 +39,9 @@ grep -q '^mode = ax$' "$tmp/ov.txt" \
     && grep -q '^stereo = ms$' "$tmp/ov.txt" \
     && grep -q '^bb = 7.50$' "$tmp/ov.txt" \
     && grep -q '^bb_freq = 140.0$' "$tmp/ov.txt" \
+    && grep -q '^bands = 2$' "$tmp/ov.txt" \
+    && grep -q '^split = 3000.0$' "$tmp/ov.txt" \
+    && grep -q '^hi_mix = 7.50$' "$tmp/ov.txt" \
     || { echo "FAIL: overrides missing from print-config:"; cat "$tmp/ov.txt"; exit 1; }
 echo "ok  all CLI overrides appear in print-config"
 
@@ -151,6 +154,53 @@ er = sum(b * b for b in nl_ms)
 rmsd = math.sqrt(ed / len(nl_lr)); rel = 10 * math.log10(ed / (er + 1e-30))
 print(f"ok  CLI mid/side nonlinear (MIX1 ax 7, drive 14): rms diff {rmsd:.4f} ({rel:+.2f} dB rel)")
 assert rmsd > 0.005 and rel < -10.0
+PY
+
+echo "== CLI raw: two-band split (hi_mix=0 kills B harmonics, ax_mix=0 kills A)"
+python3 - "$tmp" <<'PY'
+import math, sys, array
+tmp = sys.argv[1]
+fs, n = 48000, 48000
+st = array.array('f', [0.0] * (2 * n))
+for i in range(n):
+    v = 0.10 * math.sin(2 * math.pi * 1000 * i / fs) \
+      + 0.10 * math.sin(2 * math.pi * 4000 * i / fs)
+    st[2 * i] = st[2 * i + 1] = v
+open(tmp + '/in2b.raw', 'wb').write(st.tobytes())
+PY
+common="--raw --rate 48000 --mode mix1 --drive 18 --input-db 0 --output-db 0 --noise 0 --split 2500"
+# shellcheck disable=SC2086
+./huruexciter $common --bands 1 --ax-mix 10 --hi-mix 10 < "$tmp/in2b.raw" > "$tmp/2b_b1.raw"
+# shellcheck disable=SC2086
+./huruexciter $common --bands 2 --ax-mix 10 --hi-mix 10 < "$tmp/in2b.raw" > "$tmp/2b_both.raw"
+# shellcheck disable=SC2086
+./huruexciter $common --bands 2 --ax-mix 10 --hi-mix 0 < "$tmp/in2b.raw" > "$tmp/2b_lo.raw"
+# shellcheck disable=SC2086
+./huruexciter $common --bands 2 --ax-mix 0 --hi-mix 10 < "$tmp/in2b.raw" > "$tmp/2b_hi.raw"
+python3 - "$tmp" <<'PY'
+import sys, array, math
+tmp = sys.argv[1]
+def load(p):
+    a = array.array('f'); a.frombytes(open(p, 'rb').read()); return a[0::2]
+def amp(sig, f, start=24000, n=24000):
+    s = t = 0.0
+    for i in range(start, start + n):
+        ph = 2 * math.pi * f * i / 48000
+        s += sig[i] * math.cos(ph); t += sig[i] * math.sin(ph)
+    return 2 * math.hypot(s, t) / n
+def db(a, b):
+    return 20 * math.log10((a + 1e-12) / (b + 1e-12))
+b1, both, lo, hi = (load(tmp + '/2b_b1.raw'), load(tmp + '/2b_both.raw'),
+                    load(tmp + '/2b_lo.raw'), load(tmp + '/2b_hi.raw'))
+a3_b1, a3_b = amp(b1, 3000), amp(both, 3000)
+b8_b1, b8_b = amp(b1, 8000), amp(both, 8000)
+sep_b8 = db(amp(lo, 8000), b8_b)
+sep_a3 = db(amp(hi, 3000), a3_b)
+print(f"ok  CLI two-band: A3 {a3_b:.4f} (bands=1 {a3_b1:.4f}), B8 {b8_b:.4f} "
+      f"(bands=1 {b8_b1:.4f}); hi_mix=0 B8 {sep_b8:+.1f} dB, ax_mix=0 A3 {sep_a3:+.1f} dB")
+assert a3_b > 0.002 and b8_b > 0.002 and a3_b < a3_b1 * 0.5 and b8_b > b8_b1 * 1.2
+assert sep_b8 < -20.0 and sep_a3 < -20.0
+assert db(amp(lo, 3000), a3_b) > -3.0 and db(amp(hi, 8000), b8_b) > -3.0
 PY
 
 echo "== ffmpeg round-trip: wav in -> wav out"

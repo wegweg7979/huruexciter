@@ -22,6 +22,21 @@
  *
  * The harmonic creator is normalized to unity small-signal slope so quiet
  * material below the gate threshold passes through the exciter band cleanly.
+ *
+ * Two-band mode (bands = 2): after the HPF, the exciter band h is split at
+ * split_hz by a complementary Linkwitz-Riley 4th-order crossover (two
+ * identical 2nd-order Butterworth sections, Q = 0.70710678, cascaded on
+ * each side; LP4 + HP4 sum to an allpass, not to h itself). Each sub-band
+ * then runs its own peak-envelope gate and its own oversampled harmonic
+ * creator with its own halfband/delay state, giving wet_lo and wet_hi by
+ * the same per-band formula wet_b = h_b_d + g_b*(f_b - h_b_d). Taking
+ * the weights from the mode (the DC blocker runs once, on the weighted
+ * sum, before the MIX2 allpass):
+ *   MIX1: out = dry_d + (ax_mix/10)*wet_lo + (hi_mix/10)*wet_hi
+ *   MIX2: out = dry_d + 0.45*AP[(ax_mix/10)*wet_lo + (hi_mix/10)*wet_hi]
+ *   AX:   out = wet_lo + wet_hi            (both mixes ignored)
+ *   BP:   unchanged (dry-only coloration path)
+ * bands = 1 reduces every formula to the path above exactly.
  */
 #include "huruexciter_dsp.h"
 
@@ -228,7 +243,7 @@ static inline float shape_norm(float h, float drive, float tanh_bias, float deno
 
 /* Run the normalized asymmetric shaper at 1x/2x/4x through the halfband
  * cascade. Returns the base-rate sample delayed by the cascade's latency. */
-static float shape_os(HxCh *c, float h, int stages, float drive,
+static float shape_os(HxHb *up, HxHb *dn, float h, int stages, float drive,
                       float tanh_bias, float denom)
 {
     float bufA[8], bufB[8];
@@ -237,7 +252,7 @@ static float shape_os(HxCh *c, float h, int stages, float drive,
     src[0] = h;
     for (int st = 0; st < stages; ++st) {
         int set = st == 0 ? HX_K_LONG : HX_K_SHORT;
-        for (int i = 0; i < n; ++i) hb_up(&c->up[st], set, src[i], dst + 2 * i);
+        for (int i = 0; i < n; ++i) hb_up(&up[st], set, src[i], dst + 2 * i);
         float *t = src; src = dst; dst = t;
         n *= 2;
     }
@@ -247,7 +262,7 @@ static float shape_os(HxCh *c, float h, int stages, float drive,
         int set = st == 0 ? HX_K_LONG : HX_K_SHORT;
         int np = n / 2;
         for (int i = 0; i < np; ++i)
-            dst[i] = hb_down(&c->dn[st], set, src[2 * i], src[2 * i + 1]);
+            dst[i] = hb_down(&dn[st], set, src[2 * i], src[2 * i + 1]);
         float *t = src; src = dst; dst = t;
         n = np;
     }
@@ -315,6 +330,11 @@ static void design_filters(HxState *s, const HxPreset *p)
     bq_lp(&s->bb_lp_tgt, (double)p->bb_freq, 0.7071067811865476, s->fs);
     bq_lp(&s->bb_res_tgt, (double)p->bb_freq, HX_BB_RES_Q, s->fs);
     bq_allpass(&s->bb_ap_tgt, (double)p->bb_freq, HX_BB_AP_Q, s->fs);
+    /* LR4 crossover sections at split_hz: identical coefficients for both
+     * cascade stages on each side (two state slots each), used only when
+     * bands = 2 */
+    bq_lp(&s->xo_lp_c, (double)p->split_hz, 0.7071067811865476, s->fs);
+    bq_hp(&s->xo_hp_c, (double)p->split_hz, 0.7071067811865476, s->fs);
 }
 
 static void reset_os_state(HxState *s)
@@ -322,6 +342,23 @@ static void reset_os_state(HxState *s)
     for (int c = 0; c < HX_MAX_CH; ++c) {
         memset(s->c[c].up, 0, sizeof(s->c[c].up));
         memset(s->c[c].dn, 0, sizeof(s->c[c].dn));
+        memset(s->c[c].up2, 0, sizeof(s->c[c].up2));
+        memset(s->c[c].dn2, 0, sizeof(s->c[c].dn2));
+    }
+}
+
+/* A bands 1 <-> 2 switch starts the per-band chains fresh: their delay
+ * lines hold samples of the other topology (or of a long-past stint in
+ * two-band mode), and the crossover sections re-settle in milliseconds. */
+static void reset_two_band_state(HxState *s)
+{
+    for (int c = 0; c < HX_MAX_CH; ++c) {
+        memset(s->c[c].up2, 0, sizeof(s->c[c].up2));
+        memset(s->c[c].dn2, 0, sizeof(s->c[c].dn2));
+        memset(s->c[c].h_dl2, 0, sizeof(s->c[c].h_dl2));
+        memset(s->c[c].gate_env2, 0, sizeof(s->c[c].gate_env2));
+        memset(s->c[c].xo_lp, 0, sizeof(s->c[c].xo_lp));
+        memset(s->c[c].xo_hp, 0, sizeof(s->c[c].xo_hp));
     }
 }
 
@@ -332,6 +369,7 @@ void hx_apply(HxState *s, const HxPreset *in)
     int changed_os = s->rt_ready &&
         (p.oversample != s->cur.oversample || p.hp_hz != s->cur.hp_hz ||
          p.phase_hz != s->cur.phase_hz);
+    int changed_bands = s->rt_ready && p.bands != s->cur.bands;
     s->cur = p;
     s->tgt = p;
     s->bb_smooth = p.bb;
@@ -350,6 +388,7 @@ void hx_apply(HxState *s, const HxPreset *in)
         /* avoid stale halfband history when the rate topology changes */
         reset_os_state(s);
     }
+    if (changed_bands) reset_two_band_state(s);
     s->rt_ready = 1;
     s->rt_active = 0;
 }
@@ -392,7 +431,9 @@ static void control_update(HxState *s)
                t->hp_hz != c->hp_hz || t->phase_hz != c->phase_hz ||
                t->bb_freq != c->bb_freq ||
                t->drive_db != c->drive_db || t->bias != c->bias ||
-               t->thresh_db != c->thresh_db;
+               t->thresh_db != c->thresh_db ||
+               t->bands != c->bands || t->split_hz != c->split_hz ||
+               t->hi_mix != c->hi_mix;
     if (topo) { hx_apply(s, t); return; }
 
     float a = (float)(1.0 - exp(-HX_CTRL / (0.010 * (double)s->fs)));
@@ -460,6 +501,7 @@ static void process_chunk(HxState *s, float *buf, int frames,
     const float in_gain = powf(10.0f, p->input_db / 20.0f);
     const float out_gain = powf(10.0f, p->output_db / 20.0f);
     const float mix = p->ax_mix * 0.1f;
+    const float hi_mix = p->hi_mix * 0.1f;
     const float noise_amp = (p->noise / 10.0f) * HX_NOISE_WHITE;
     const float drive = powf(10.0f, p->drive_db / 20.0f);
     const float tanh_bias = tanhf(p->bias);
@@ -510,22 +552,61 @@ static void process_chunk(HxState *s, float *buf, int frames,
             HxCh *cs = &s->c[c];
             float x = x_int[c];
 
-            /* exciter band + envelope/gate */
-            float h = bq_tick(&s->hpf_c, &cs->hpf, x);
-            float a = fabsf(h);
-            cs->gate_env = a > cs->gate_env ? a + env_att * (cs->gate_env - a)
-                                            : a + env_rel * (cs->gate_env - a);
-            float g = (float)((cs->gate_env - th_lin) / th_span);
-            if (g < 0.0f) g = 0.0f; else if (g > 1.0f) g = 1.0f;
-            g = g * g * (3.0f - 2.0f * g);
+            float wet, wet_ap;
+            if (p->bands == 2) {
+                /* two-band: split the exciter band at split_hz (LR4: two
+                 * cascaded Butterworth sections per side), then run a
+                 * complete gate/shaper chain per sub-band. The DC blocker
+                 * runs once, on the mode-weighted sum, before the MIX2
+                 * allpass (BP tracks the unweighted sum, as the AX path
+                 * does, so its state stays settled when the mode flips). */
+                float h = bq_tick(&s->hpf_c, &cs->hpf, x);
+                float hbnd[2];
+                hbnd[0] = bq_tick(&s->xo_lp_c, &cs->xo_lp[0], h);
+                hbnd[0] = bq_tick(&s->xo_lp_c, &cs->xo_lp[1], hbnd[0]);
+                hbnd[1] = bq_tick(&s->xo_hp_c, &cs->xo_hp[0], h);
+                hbnd[1] = bq_tick(&s->xo_hp_c, &cs->xo_hp[1], hbnd[1]);
+                float wet_b[2];
+                for (int b = 0; b < 2; ++b) {
+                    float a = fabsf(hbnd[b]);
+                    cs->gate_env2[b] = a > cs->gate_env2[b]
+                        ? a + env_att * (cs->gate_env2[b] - a)
+                        : a + env_rel * (cs->gate_env2[b] - a);
+                    float gb = (float)((cs->gate_env2[b] - th_lin) / th_span);
+                    if (gb < 0.0f) gb = 0.0f; else if (gb > 1.0f) gb = 1.0f;
+                    gb = gb * gb * (3.0f - 2.0f * gb);
+                    float fb = shape_os(cs->up2[b], cs->dn2[b], hbnd[b],
+                                        stages, drive, tanh_bias, denom);
+                    float hb_d = delay_tick(&cs->h_dl2[b], hbnd[b], s);
+                    wet_b[b] = hb_d + gb * (fb - hb_d);
+                }
+                float wlo, whi;
+                if (p->mode == HX_MODE_MIX1 || p->mode == HX_MODE_MIX2) {
+                    wlo = mix; whi = hi_mix;
+                } else {
+                    wlo = 1.0f; whi = 1.0f;
+                }
+                float wet_sum = wlo * wet_b[0] + whi * wet_b[1];
+                wet = dc_block(&cs->dc_x1, &cs->dc_y1, wet_sum, dc_R);
+                wet_ap = bq_tick(&s->ap_c, &cs->ap, wet);
+            } else {
+                /* exciter band + envelope/gate */
+                float h = bq_tick(&s->hpf_c, &cs->hpf, x);
+                float a = fabsf(h);
+                cs->gate_env = a > cs->gate_env ? a + env_att * (cs->gate_env - a)
+                                                : a + env_rel * (cs->gate_env - a);
+                float g = (float)((cs->gate_env - th_lin) / th_span);
+                if (g < 0.0f) g = 0.0f; else if (g > 1.0f) g = 1.0f;
+                g = g * g * (3.0f - 2.0f * g);
 
-            /* nonlinear harmonic creator (oversampled, latency L) and its
-             * linear band reference delayed by the same L */
-            float f = shape_os(cs, h, stages, drive, tanh_bias, denom);
-            float h_d = delay_tick(&cs->h_dl, h, s);
-            float wet = h_d + g * (f - h_d);
-            wet = dc_block(&cs->dc_x1, &cs->dc_y1, wet, dc_R);
-            float wet_ap = bq_tick(&s->ap_c, &cs->ap, wet);
+                /* nonlinear harmonic creator (oversampled, latency L) and its
+                 * linear band reference delayed by the same L */
+                float f = shape_os(cs->up, cs->dn, h, stages, drive, tanh_bias, denom);
+                float h_d = delay_tick(&cs->h_dl, h, s);
+                wet = h_d + g * (f - h_d);
+                wet = dc_block(&cs->dc_x1, &cs->dc_y1, wet, dc_R);
+                wet_ap = bq_tick(&s->ap_c, &cs->ap, wet);
+            }
 
             /* dry path, aligned to the oversampler */
             float dry_d = delay_tick(&cs->dry_dl, x, s);
@@ -563,7 +644,8 @@ static void process_chunk(HxState *s, float *buf, int frames,
                 break;
             }
             case HX_MODE_MIX2: {
-                float g2 = mix * HX_MIX2_SCALE;
+                /* bands=2: wet_ap already carries the per-band weights */
+                float g2 = p->bands == 2 ? HX_MIX2_SCALE : mix * HX_MIX2_SCALE;
                 y = dry_d + g2 * wet_ap;
                 ax_sig = g2 * wet_ap;
                 break;
@@ -574,8 +656,9 @@ static void process_chunk(HxState *s, float *buf, int frames,
                 break;
             case HX_MODE_MIX1:
             default:
-                y = dry_d + mix * wet;
-                ax_sig = mix * wet;
+                /* bands=2: wet already is the weighted, DC-blocked sum */
+                if (p->bands == 2) { y = dry_d + wet; ax_sig = wet; }
+                else { y = dry_d + mix * wet; ax_sig = mix * wet; }
                 break;
             }
 

@@ -41,6 +41,9 @@ static void usage(FILE *out)
         "  --stereo NAME       stereo processing: lr | ms (mid/side, default lr)\n"
         "  --bb N              Big Bottom amount (0 = off .. 10, default 0)\n"
         "  --bb-freq HZ        Big Bottom low-pass tune (50..190, default 110)\n"
+        "  --bands N           exciter sub-bands: 1 (default) or 2 (band-split)\n"
+        "  --split HZ          two-band crossover frequency (500..10000, default 2500)\n"
+        "  --hi-mix N          high-band harmonic amount, bands=2 (0..10, default 5)\n"
         "  --rate HZ           sample rate for --raw / decode (1000..768000, default 48000)\n"
         "  --raw               raw f32le stereo on stdin -> stdout\n"
         "  --emit-conf         print the PipeWire filter-chain config block\n"
@@ -389,6 +392,12 @@ int main(int argc, char *argv[])
             p.bb = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--bb-freq") && i + 1 < argc) {
             p.bb_freq = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--bands") && i + 1 < argc) {
+            p.bands = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--split") && i + 1 < argc) {
+            p.split_hz = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--hi-mix") && i + 1 < argc) {
+            p.hi_mix = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--rate") && i + 1 < argc) {
             const char *rv = argv[++i];
             char *end = NULL;

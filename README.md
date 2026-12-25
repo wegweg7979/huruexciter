@@ -45,6 +45,10 @@ in * input gain
   -> * output gain
 ```
 
+With `bands = 2` the band `h` is LR4-split and each sub-band runs its own
+gate/shaper chain with its own amount — see “Two-band split” below; the
+diagram above is the default single-band path.
+
 ### Modes (MODE switch)
 
 | Mode | What it models | Output |
@@ -163,6 +167,70 @@ the LR warm-up level). The shared-state schema bumped HXE2 → HXE3
 (schema 3) for the new field; an old shared file is backed up and reset
 to defaults, as with a corrupt file.
 
+### Two-band split (`bands = 2`)
+
+A preset/CLI model tuning (not on the hardware face), like Big Bottom and
+mid/side: `bands = 1|2` (default 1, the single-band exciter above; a preset
+file without the key loads as 1, and an invalid value clamps to 1),
+`split` 500..10000 Hz (default 2500; the key `split_hz` is also accepted)
+and `hi_mix` 0..10 (default 5.0). The low band's harmonic amount is the
+existing `ax_mix`; `hi_mix` is the high band's. CLI: `--bands 1|2`,
+`--split HZ`, `--hi-mix N`. These are topology changes, so a live switch
+(including `hi_mix`) applies instantly on the next block, like mode.
+
+With `bands = 2` the exciter band `h` (after the HPF at `hp_hz`, as today)
+is split at `split_hz` by a complementary Linkwitz-Riley 4th-order
+crossover: the low band is two identical 2nd-order Butterworth low-passes
+(Q = 0.70710678) in cascade, the high band the same two high-passes.
+LP4 + HP4 sum to an allpass — unity magnitude with a phase rotation, not
+to `h` itself (measured in linear AX below). Each sub-band then runs its
+own complete chain on its own signal: its own peak envelope/gate (same
+0.8 ms / 120 ms constants and `thresh_db`, on that band's signal), its own
+oversampled harmonic creator (its own halfband state and delay lines, one
+per channel per band) and its own linear-band delay alignment, all sharing
+`drive_db`, `bias`, `oversample` and the rest of the tuning. Per band the
+wet formula is the familiar `wet_b = h_b_d + g_b·(f_b − h_b_d)`. The DC
+blocker runs once, on the summed wet, before the MIX2 allpass / AX / MIX1
+use; `ax_sig` metering follows the mode's wet contribution as today, and
+latency is unchanged (the crossover adds no delay, both shapers share the
+oversampler latency, and dry alignment is as before):
+
+```
+MIX1:  y = dry_d + (ax_mix/10)·wet_lo + (hi_mix/10)·wet_hi
+MIX2:  y = dry_d + 0.45·AP[(ax_mix/10)·wet_lo + (hi_mix/10)·wet_hi]
+AX:    y = wet_lo + wet_hi        (both bands, unity; mixes ignored)
+BP:    unchanged (dry-only coloration path)
+```
+
+With `bands = 1` every formula reduces exactly to the single-band path:
+the default `vocal`/`bass`/`air` renders are bit-identical to the previous
+build (verified by sha256), and the crossover/per-band state is not
+advanced at all.
+
+Measured (MIX1, input/output 0 dB, noise/hum off, oversampling 4×,
+48 kHz, `drive` 18 dB, split 2500 Hz; probe = 1 kHz tone A + 4 kHz tone B,
+each 0.10 peak ≈ −20 dBFS, measured over the settled second half):
+single-band gives A3 (3 kHz) 0.0118 and B8 (8 kHz) 0.0052 — the 3 kHz
+reading also carries B−A intermodulation from the shared shaper, which the
+split removes. Two-band at `ax_mix = hi_mix = 10` gives A2 0.0077,
+A3 0.0040, B8 0.0078, B12 0.0022, so both bands excite at once. With
+`hi_mix = 0` the B harmonics collapse (8 kHz −40.7 dB, 12 kHz −46.6 dB vs
+both=10) while A's stay (3 kHz −0.71 dB, 2 kHz −0.01 dB); with
+`ax_mix = 0` the A harmonics collapse (3 kHz −22.0 dB, 2 kHz −63.0 dB)
+while B's stay (8 kHz −0.08 dB). The amount is linear in the wet mix:
+isolating the high-band wet by subtracting the `hi_mix = 0` render,
+`hi_mix = 5` is 0.500× the `hi_mix = 10` wet at both 8 and 12 kHz.
+Per-band gating: with A loud (0.10) and B quiet (0.002 peak, −54 dBFS,
+its band below the −42 dBFS threshold) A3 measures 0.0019 while B8 is
+1.3e-06; swapped, B8 is 0.0077 and A3 is 1.4e-05. In AX the two mixes are
+ignored bit-for-bit and both bands sum unweighted; linearly (small
+signal) the AX magnitudes match single-band exactly (4 kHz −0.01 dB,
+1 kHz −1.48 dB from the HPF), as the allpass sum predicts. At extreme
+settings (drive 36 dB requested — clamped to the 30 dB maximum — in/out
++18 dB, `stereo = ms`, all modes) the output stays finite, peak 12.9.
+The shared-state schema bumped HXE3 → HXE4 (schema 4) for the new fields;
+an old shared file is backed up and reset to defaults.
+
 ### Model tuning (presets / CLI; fixed on the hardware face)
 
 The window exposes the hardware controls only. For sound design these
@@ -179,6 +247,9 @@ optional preset keys are available (also saved and parsed):
 | `stereo` | `lr`, `ms` | `lr` | stereo processing: L/R or mid/side (see above) |
 | `bb` | 0..10 | 0 | Big Bottom amount (0 = off) |
 | `bb_freq` | 50..190 Hz | 110 | Big Bottom low-pass tune |
+| `bands` | 1, 2 | 1 | exciter sub-bands: 1 = single-band, 2 = split at `split` |
+| `split` | 500..10000 Hz | 2500 | LR4 crossover between the sub-bands (`bands = 2` only; `split_hz` alias accepted) |
+| `hi_mix` | 0..10 | 5 | high-band harmonic amount (`bands = 2` only; the low band uses `ax_mix`) |
 
 ### Analog panel
 
@@ -309,6 +380,9 @@ oversample = 4
 stereo = lr
 bb = 0.00
 bb_freq = 110.0
+bands = 1
+split = 2500.0
+hi_mix = 5.00
 ```
 
 Bundled presets: `vocal`, `air` (factory default balance), `presence`
@@ -319,13 +393,13 @@ synthesis for small speakers), `bass_bb` (Big Bottom at 100 Hz),
 CLI overrides start from the selected preset: `--mode`, `--meter`,
 `--input-db`, `--ax-mix`, `--output-db`, `--noise`, `--mains off|50|60`,
 `--hp`, `--drive`, `--bias`, `--thresh`, `--phase`, `--oversample`,
-`--stereo`, `--bb`, `--bb-freq`.
+`--stereo`, `--bb`, `--bb-freq`, `--bands`, `--split`, `--hi-mix`.
 
 ## Verification
 
 `bin/exc-check` (C side, all passing) covers:
 
-- `tools/exc_harness`: 63 numeric checks — AX high-pass −36.3 dB at 100 Hz /
+- `tools/exc_harness`: 83 numeric checks — AX high-pass −36.3 dB at 100 Hz /
   unity at 4 k and 12 k; AX ignores AX MIX (0 vs 10 bit-identical); MIX1
   low-end flat/HF boost and AX MIX 0 = dry; MIX2 dip at phase_hz, recovery
   above it and dip depth growing with mix; BP subtle THD; even+odd harmonics
@@ -343,19 +417,37 @@ CLI overrides start from the selected preset: `--mode`, `--meter`,
   (4.68e-07, also 4.92e-07 with Big Bottom on M/S), the nonlinear
   discriminator (rms diff 0.0247 / −20.05 dB rel), exact mono/pure-side
   symmetry in MIX1, bit-identical hiss+hum on silence, ch==1 passthrough,
-  and stereo clamp + old-file/unknown-value + save/parse/print round-trip.
+  and stereo clamp + old-file/unknown-value + save/parse/print round-trip;
+  two-band on the 1 kHz + 4 kHz probe (split 2500 Hz, drive 18 dB): differs
+  from single-band (A3 0.0040 vs 0.0118, B8 0.0078 vs 0.0052), `hi_mix = 0`
+  suppresses B8/B12 by −40.7/−46.6 dB while A3 stays (−0.71 dB),
+  `ax_mix = 0` suppresses A3/A2 by −22.0/−63.0 dB while B8 stays (−0.08 dB),
+  both at 10 together (A2 0.0077, A3 0.0040, B8 0.0078, B12 0.0022),
+  isolated hi-wet linearity (`hi_mix` 5 = 0.500× 10 at 8/12 kHz), per-band
+  gate (loud/quiet 0.10/0.002 swapped: A3 0.0019 vs B8 1.3e-06, and
+  B8 0.0077 vs A3 1.4e-05), AX ignoring both mixes with both bands present,
+  linear LR4-allpass magnitudes matching single-band, extreme bands=2 in
+  MS/all modes finite (peak 12.9), chunk-size invariance (512/7-frame
+  chunks bit-identical), and bands/split/hi_mix clamp + save/parse/print
+  round-trip + `split_hz` alias + old-file-exactly-bands=1.
 - `tools/hx_smooth_check`: first `hx_apply_rt` equals `hx_apply` bit-for-bit;
   live output-gain and AX MIX changes ramp without clicks and settle; a live
   bb 0 → 10 change ramps click-free (max jump 0.0025 vs 0.0016 steady) and
   settles +3.81 dB at 50 Hz, bb_freq re-applies instantly, and a live
   stereo lr → ms → lr switch applies instantly (topology), stays finite
-  and settles back to the warm-up level (−15.24 dBFS).
+  and settles back to the warm-up level (−15.24 dBFS); live bands 1 → 2,
+  `hi_mix` 10 → 0 and split 2500 → 3500 Hz all apply instantly (topology),
+  stay finite, the hi_mix change settles with 8 kHz −40.7 dB down, and
+  bands 2 → 1 resettles (+0.00 dB at 8 kHz vs the bands=1 warm-up).
 - CLI checks: all presets parse; every override (incl. `--stereo`,
-  `--bb`/`--bb-freq`) appears in `--print-config`; raw render of the `aux`
+  `--bb`/`--bb-freq`, `--bands`/`--split`/`--hi-mix`) appears in
+  `--print-config`; raw render of the `aux`
   preset adds H2/H3 harmonics to a 4 kHz tone; raw Big Bottom render
   boosts 50 Hz and leaves 1 kHz; raw mid/side render commutes in the
   linear setting, differs nonlinearly (rms diff 0.0247), and leaves the
-  silence hiss+hum bit-identical; ffmpeg wav→wav round-trip; emit-conf
+  silence hiss+hum bit-identical; raw two-band render separates the probe
+  bands (`hi_mix = 0` puts B8 −40.7 dB down, `ax_mix = 0` puts A3 −22.0 dB
+  down); ffmpeg wav→wav round-trip; emit-conf
   monitor/mic/system/label shapes.
 - `tools/hx_host_check`: 21 checks — LADSPA descriptor id 25001,
   `huruexciter_ax`, 5 ports; plugin output bit-identical to CLI; live shared-
@@ -364,16 +456,18 @@ CLI overrides start from the selected preset: `--mode`, `--meter`,
   published; deactivate clears running.
 - `tools/shared_lifecycle_check`: 36 checks — create/default, reopen,
   short-file extension, corrupt backup/reset, `create=0` untouched/missing,
-  and an old HXE2/schema-2 file backed up and reset to the HXE3 defaults.
+  and an old HXE3/schema-3 file backed up and reset to the HXE4 defaults
+  (including bands=1/split 2500/hi_mix 5).
 - `bin/chain-check`: private PipeWire host accepts the emitted config, maps
   Bypass as control 0 and audio ports 0/1 in, 2/3 out.
 - `bin/ctl-check`: full `huruexciter-ctl` dry-run suite (on/off/use/unuse,
   bypass/latency without restart, device listing/selection/validation,
   monitor→native tap, source-mode mute, recorded-while-off, racked locks).
 
-`bin/gui-test` passes both Qt suites: model tests (defaults/clamping,
-undo/redo grouping, preset round-trip incl. tuning fields, bb/bb_freq and
-stereo, shared round-trip incl. stereo,
+`bin/gui-test` passes both Qt suites: model tests (defaults/clamping incl.
+bands/split/hi_mix, undo/redo grouping, preset round-trip incl. tuning
+fields, bb/bb_freq, stereo and bands/split/hi_mix, shared round-trip incl.
+stereo and the two-band fields,
 live engine with test noise and a WAV, chain/device dry-run, racked routing)
 and QML wiring tests (hardware face objects, clicking MODE/METER/MAINS,
 AX MIX dim in BP/AX, knob drag → shared file + single undo, demo VU meters
@@ -382,16 +476,18 @@ pickers lock). It also writes `build/smoke.png`.
 
 ## Notes / not doing yet
 
-- No external sidechain, linear-phase filters, band-split multiband
-  exciter, or analog component modeling beyond hiss/hum.
+- No external sidechain, linear-phase filters, more than two bands (or
+  per-band tuning beyond the `hi_mix` amount), or analog component
+  modeling beyond hiss/hum. The two-band split itself is in (see above).
 - Plugin latency is the harmonic-creator oversampler's 0/47/54.5 frames
   (1×/2×/4×); hosts/filter-chain do not compensate it. The ctl's
   `node.latency` request is a graph-quantum setting, not plugin PDC.
 - Preset keys not on the face (`hp`, `drive`, `bias`, `thresh`, `phase`,
-  `oversample`, `stereo`, `bb_freq`) apply instantly when changed (`bb`
-  blends like AX MIX); only the five face controls (plus meter selection)
-  are exposed in the window, so Big Bottom and mid/side are set from
-  presets/CLI.
+  `oversample`, `stereo`, `bb_freq`, `bands`, `split`, `hi_mix`) apply
+  instantly when changed (`bb` blends like AX MIX; `hi_mix` is a topology
+  change and applies instantly too); only the five face controls (plus
+  meter selection) are exposed in the window, so Big Bottom, mid/side and
+  the two-band split are set from presets/CLI.
 
 ## Layout
 
@@ -399,7 +495,7 @@ pickers lock). It also writes `build/smoke.png`.
 src/huruexciter_dsp.{c,h}      exciter DSP core: HPF, oversampled harmonic
                                creator, gate, DC blocker, MIX2 allpass,
                                Big Bottom sidechain, mid/side transform,
-                               noise/hum, gain metering
+                               two-band LR4 split, noise/hum, gain metering
 src/huruexciter_presets.c      preset defaults/clamp/parser/printer
 src/huruexciter_shared.{c,h}   GUI <-> plugin mmap struct + seqlock helpers
 src/huruexciter_ladspa.c       LADSPA plugin (id 25001, label huruexciter_ax)

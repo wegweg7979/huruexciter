@@ -10,7 +10,10 @@
  * the mid/side stereo mode (linear commutation, the M/S decomposition
  * recombining to the LR result, a nonlinear discriminator, exact
  * mono/pure-side symmetry, hiss/hum kept in the L/R domain, mono-channel
- * passthrough, and the stereo preset key).
+ * passthrough, and the stereo preset key), and the two-band mode (LR4
+ * split at 2500 Hz on a 1 kHz + 4 kHz two-tone probe: per-band harmonic
+ * separation in dB, linear hi_mix scaling, per-band gating, AX ignoring
+ * both mixes, extreme-setting bounds, chunk invariance, preset keys).
  */
 #include "huruexciter_dsp.h"
 
@@ -160,6 +163,37 @@ static double measure_rms_db_fs(const HxPreset *p, double freq, double amp, int 
     double db = rms_db(buf + 2 * settle, n);
     free(buf);
     return db;
+}
+
+/* Render a 1 kHz (ampA) + 4 kHz (ampB) two-tone, identical in both
+ * channels, optionally in `chunk`-frame hx_process calls (chunk <= 0
+ * means one call). Returns a malloc'd interleaved stereo buffer. */
+static float *render_two(const HxPreset *p, double ampA, double ampB,
+                         int total, int chunk)
+{
+    HxState st;
+    hx_init(&st, FS, 2);
+    hx_apply(&st, p);
+    float *buf = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+    for (int i = 0; i < total; ++i) {
+        double v = ampA * sin(2.0 * M_PI * 1000.0 * i / FS)
+                 + ampB * sin(2.0 * M_PI * 4000.0 * i / FS);
+        buf[2 * i] = buf[2 * i + 1] = (float)v;
+    }
+    if (chunk <= 0) chunk = total;
+    for (int pos = 0; pos < total; pos += chunk) {
+        int m = total - pos; if (m > chunk) m = chunk;
+        hx_process(&st, buf + 2 * pos, m);
+    }
+    return buf;
+}
+
+/* Two-tone harmonic amplitude in the settled second half of the
+ * 1 s / 48000-frame renders below (all probe frequencies complete an
+ * integer number of cycles in the 24000-frame window). */
+static double two_amp(const float *buf, double freq)
+{
+    return tone_amp(buf + 2 * 24000, 24000, freq);
 }
 
 static char g_print_buf[2048];
@@ -910,6 +944,273 @@ int main(void)
             remove(pa); remove(pb);
         }
         free(in_st); free(in_ab); free(ba); free(bu); free(bc);
+    }
+
+    /* ---- two-band (bands = 2) split exciter ----
+     * Probe: tone A 1000 Hz and tone B 4000 Hz, each 0.10 peak
+     * (-20 dBFS), split 2500 Hz, MIX1, input/output 0 dB, noise/hum off,
+     * drive 18 dB (both per-band gates fully open at the default
+     * thresh -42 dB), oversampling 4x, 48 kHz, 1 s renders measured over
+     * the settled second half. A's harmonics: 2/3 kHz; B's: 8/12 kHz.
+     * In the single-band engine the shaper also makes intermodulation
+     * products (e.g. B-A = 3 kHz), which the split largely removes. */
+    {
+        HxPreset tb = base;
+        tb.mode = HX_MODE_MIX1;
+        tb.ax_mix = 10.0f;
+        tb.bands = 2;
+        tb.split_hz = 2500.0f;
+        tb.hi_mix = 10.0f;
+        tb.input_db = 0.0f;
+        tb.output_db = 0.0f;
+        tb.noise = 0.0f;
+        tb.mains_hz = 0;
+        tb.drive_db = 18.0f;
+        tb.bb = 0.0f;
+        tb.stereo = HX_STEREO_LR;
+        const int total = 48000;
+
+        HxPreset p_b1 = tb;  p_b1.bands = 1;
+        HxPreset p_lo = tb;  p_lo.hi_mix = 0.0f;
+        HxPreset p_hi = tb;  p_hi.ax_mix = 0.0f;
+        HxPreset p_hi5 = tb; p_hi5.hi_mix = 5.0f;
+
+        float *r_b1 = render_two(&p_b1, 0.10, 0.10, total, 0);
+        float *r_both = render_two(&tb, 0.10, 0.10, total, 0);
+        float *r_lo = render_two(&p_lo, 0.10, 0.10, total, 0);
+        float *r_hi = render_two(&p_hi, 0.10, 0.10, total, 0);
+        float *r_hi5 = render_two(&p_hi5, 0.10, 0.10, total, 0);
+
+        double a2_1 = two_amp(r_b1, 2000.0), a3_1 = two_amp(r_b1, 3000.0);
+        double a2_b = two_amp(r_both, 2000.0), a3_b = two_amp(r_both, 3000.0);
+        double b8_1 = two_amp(r_b1, 8000.0), b12_1 = two_amp(r_b1, 12000.0);
+        double b8_b = two_amp(r_both, 8000.0), b12_b = two_amp(r_both, 12000.0);
+        double a2_lo = two_amp(r_lo, 2000.0), a3_lo = two_amp(r_lo, 3000.0);
+        double b8_lo = two_amp(r_lo, 8000.0), b12_lo = two_amp(r_lo, 12000.0);
+        double a2_hi = two_amp(r_hi, 2000.0), a3_hi = two_amp(r_hi, 3000.0);
+        double b8_hi = two_amp(r_hi, 8000.0), b12_hi = two_amp(r_hi, 12000.0);
+        (void)a2_1; (void)b12_1;
+
+        int diff = 0;
+        for (int i = 0; i < 2 * total; ++i) if (r_b1[i] != r_both[i]) ++diff;
+        CHECK(diff > 0 && a3_b < a3_1 * 0.5 && b8_b > b8_1 * 1.2,
+              "two-band differs from single-band (A3 %.4f vs %.4f, B8 %.4f vs "
+              "%.4f single-band, %d differing samples)",
+              a3_b, a3_1, b8_b, b8_1, diff);
+
+        double sep_b8_lo = 20.0 * log10((b8_lo + 1e-12) / (b8_b + 1e-12));
+        double sep_b12_lo = 20.0 * log10((b12_lo + 1e-12) / (b12_b + 1e-12));
+        CHECK(sep_b8_lo < -20.0 && sep_b12_lo < -20.0,
+              "two-band hi_mix=0 kills B harmonics (8 kHz %+.1f dB, 12 kHz "
+              "%+.1f dB vs both=10)", sep_b8_lo, sep_b12_lo);
+        double keep_a3_lo = 20.0 * log10((a3_lo + 1e-12) / (a3_b + 1e-12));
+        double keep_a2_lo = 20.0 * log10((a2_lo + 1e-12) / (a2_b + 1e-12));
+        CHECK(keep_a3_lo > -3.0 && keep_a2_lo > -3.0,
+              "two-band hi_mix=0 keeps A harmonics (3 kHz %+.2f dB, 2 kHz "
+              "%+.2f dB vs both=10)", keep_a3_lo, keep_a2_lo);
+
+        double sep_a3_hi = 20.0 * log10((a3_hi + 1e-12) / (a3_b + 1e-12));
+        double sep_a2_hi = 20.0 * log10((a2_hi + 1e-12) / (a2_b + 1e-12));
+        CHECK(sep_a3_hi < -20.0 && sep_a2_hi < -20.0,
+              "two-band ax_mix=0 kills A harmonics (3 kHz %+.1f dB, 2 kHz "
+              "%+.1f dB vs both=10)", sep_a3_hi, sep_a2_hi);
+        double keep_b8_hi = 20.0 * log10((b8_hi + 1e-12) / (b8_b + 1e-12));
+        double keep_b12_hi = 20.0 * log10((b12_hi + 1e-12) / (b12_b + 1e-12));
+        CHECK(keep_b8_hi > -3.0 && keep_b12_hi > -3.0,
+              "two-band ax_mix=0 keeps B harmonics (8 kHz %+.2f dB, 12 kHz "
+              "%+.2f dB vs both=10)", keep_b8_hi, keep_b12_hi);
+        CHECK(a3_b > 0.002 && b8_b > 0.002 && a2_b > 0.002 && b12_b > 0.001,
+              "two-band ax_mix=hi_mix=10 excites both bands at once "
+              "(A2 %.4f, A3 %.4f, B8 %.4f, B12 %.4f)",
+              a2_b, a3_b, b8_b, b12_b);
+
+        /* hi-band wet amplitude is linear in hi_mix: isolate it by
+         * subtracting the hi_mix=0 render (same dry + low wet), then
+         * hi_mix=5 must be exactly half of hi_mix=10. */
+        {
+            float *d10 = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+            float *d5 = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+            for (int i = 0; i < 2 * total; ++i) {
+                d10[i] = r_both[i] - r_lo[i];
+                d5[i] = r_hi5[i] - r_lo[i];
+            }
+            double r8 = two_amp(d5, 8000.0) / (two_amp(d10, 8000.0) + 1e-12);
+            double r12 = two_amp(d5, 12000.0) / (two_amp(d10, 12000.0) + 1e-12);
+            CHECK(fabs(r8 - 0.5) < 0.05 && fabs(r12 - 0.5) < 0.05,
+                  "hi_mix is linear in the wet amount (isolated hi wet, "
+                  "hi_mix=5 vs 10: 8 kHz ratio %.3f, 12 kHz %.3f)", r8, r12);
+            free(d10); free(d5);
+        }
+
+        /* per-band gate: A loud (-20 dBFS) opens only the low gate while
+         * B is quiet (-54 dBFS peak, its band envelope below the default
+         * -42 dBFS threshold), so B gets no harmonics from its own band
+         * while A's harmonics are present - and vice versa. */
+        {
+            float *g1 = render_two(&tb, 0.10, 0.002, total, 0);
+            double ga3 = two_amp(g1, 3000.0), gb8 = two_amp(g1, 8000.0);
+            CHECK(ga3 > 0.001 && gb8 < ga3 * 0.01,
+                  "two-band per-band gate (loud A 0.10 / quiet B 0.002): "
+                  "A3 %.4f present, B8 %.2e absent", ga3, gb8);
+            free(g1);
+            float *g2 = render_two(&tb, 0.002, 0.10, total, 0);
+            double ra3 = two_amp(g2, 3000.0), rb8 = two_amp(g2, 8000.0);
+            CHECK(rb8 > 0.001 && ra3 < rb8 * 0.01,
+                  "two-band per-band gate (quiet A 0.002 / loud B 0.10): "
+                  "B8 %.4f present, A3 %.2e absent", rb8, ra3);
+            free(g2);
+        }
+
+        /* AX with bands=2 sums both bands unweighted: identical for
+         * ax_mix=hi_mix=0 and =10, with both bands' harmonics present.
+         * Linearly (small signal, gates closed) the LR4 sum is an
+         * allpass, so the AX magnitudes match single-band exactly. */
+        {
+            HxPreset ax0 = tb, ax10 = tb;
+            ax0.mode = ax10.mode = HX_MODE_AX;
+            ax0.ax_mix = 0.0f; ax0.hi_mix = 0.0f;
+            ax10.ax_mix = 10.0f; ax10.hi_mix = 10.0f;
+            float *xa = render_two(&ax0, 0.10, 0.10, total, 0);
+            float *xb = render_two(&ax10, 0.10, 0.10, total, 0);
+            int xdiff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (xa[i] != xb[i]) ++xdiff;
+            double xa3 = two_amp(xa, 3000.0), xb8 = two_amp(xa, 8000.0);
+            CHECK(xdiff == 0 && xa3 > 0.001 && xb8 > 0.001,
+                  "two-band AX ignores ax_mix and hi_mix and sums both "
+                  "bands (%d differing samples, A3 %.4f, B8 %.4f)",
+                  xdiff, xa3, xb8);
+            free(xa); free(xb);
+
+            HxPreset lin1 = tb, lin2 = tb;
+            lin1.mode = lin2.mode = HX_MODE_AX;
+            lin1.bands = 1; lin2.bands = 2;
+            double lg1 = measure_gain_db(&lin1, 4000.0, 0.002, 0.3, 0.5);
+            double lg2 = measure_gain_db(&lin2, 4000.0, 0.002, 0.3, 0.5);
+            double lg1k = measure_gain_db(&lin2, 1000.0, 0.002, 0.5, 0.5);
+            CHECK(fabs(lg2 - lg1) < 0.05 && fabs(lg1k) < 2.0 && fabs(lg2) < 1.0,
+                  "two-band LR4 sum is an allpass (linear AX 4 kHz gain: "
+                  "bands=2 %.2f dB vs bands=1 %.2f dB; 1 kHz %+.2f dB)",
+                  lg2, lg1, lg1k);
+        }
+
+        /* extreme settings, bands=2, every mode, stereo=ms: finite and
+         * bounded (drive_db 36 clamps to the 30 dB preset maximum) */
+        {
+            int bad = 0;
+            double peak = 0.0;
+            int modes[4] = {HX_MODE_BP, HX_MODE_MIX1, HX_MODE_MIX2, HX_MODE_AX};
+            for (int k = 0; k < 4; ++k) {
+                HxPreset ex = tb;
+                ex.mode = modes[k];
+                ex.stereo = HX_STEREO_MS;
+                ex.drive_db = 36.0f;
+                ex.bias = 0.8f;
+                ex.input_db = 18.0f;
+                ex.output_db = 18.0f;
+                ex.noise = 10.0f;
+                ex.mains_hz = 60;
+                ex.bb = 10.0f;
+                float *eb = render_two(&ex, 0.10, 0.10, total, 0);
+                for (int i = 0; i < 2 * total; ++i) {
+                    if (!isfinite(eb[i])) ++bad;
+                    if (fabs(eb[i]) > peak) peak = fabs(eb[i]);
+                }
+                free(eb);
+            }
+            CHECK(bad == 0 && peak < 100.0,
+                  "two-band extreme (drive 36->30 dB clamped, in/out +18 dB, "
+                  "MS, all modes) stays finite and bounded (peak %.1f, bad %d)",
+                  peak, bad);
+        }
+
+        /* chunk size does not change the render */
+        {
+            float *ref = render_two(&tb, 0.10, 0.10, total, 0);
+            float *c512 = render_two(&tb, 0.10, 0.10, total, 512);
+            float *c7 = render_two(&tb, 0.10, 0.10, total, 7);
+            int d512 = 0, d7 = 0;
+            for (int i = 0; i < 2 * total; ++i) {
+                if (ref[i] != c512[i]) ++d512;
+                if (ref[i] != c7[i]) ++d7;
+            }
+            CHECK(d512 == 0 && d7 == 0,
+                  "two-band chunk-size invariance (512/7-frame chunks vs "
+                  "whole buffer: %d/%d differing samples)", d512, d7);
+            free(ref); free(c512); free(c7);
+        }
+
+        /* preset keys: clamps, round-trip incl. print, split_hz alias,
+         * and an old file without the keys reducing exactly to the
+         * single-band render */
+        {
+            HxPreset c = tb;
+            c.bands = 99; c.split_hz = 100.0f; c.hi_mix = -1.0f;
+            hx_preset_clamp(&c);
+            int b99 = c.bands; double s_lo = c.split_hz, h_lo = c.hi_mix;
+            c.bands = 0; c.split_hz = 99999.0f; c.hi_mix = 99.0f;
+            hx_preset_clamp(&c);
+            CHECK(b99 == 1 && c.bands == 1 && s_lo == 500.0 && c.split_hz == 10000.0 &&
+                  h_lo == 0.0 && c.hi_mix == 10.0,
+                  "two-band preset clamp (bands 99/0 -> %d/%d, split -> "
+                  "%.0f/%.0f Hz, hi_mix -> %.1f/%.1f)",
+                  b99, c.bands, s_lo, (double)c.split_hz, h_lo, (double)c.hi_mix);
+
+            HxPreset p = tb;
+            p.split_hz = 3000.0f; p.hi_mix = 7.5f;
+            const char *path = "exc_harness_2b_rt.exc";
+            CHECK(hx_preset_save_file(path, &p) == 0, "two-band preset saves");
+            HxPreset got;
+            char err[256] = "";
+            int rc = hx_preset_parse_file(path, &got, err, sizeof(err));
+            CHECK(rc == 0 && got.bands == 2 && fabsf(got.split_hz - 3000.0f) < 0.06f &&
+                  fabsf(got.hi_mix - 7.5f) < 0.01f,
+                  "two-band preset round-trip (bands %d, split %.1f Hz, "
+                  "hi_mix %.2f)", got.bands, (double)got.split_hz,
+                  (double)got.hi_mix);
+            remove(path);
+
+            g_print_buf[0] = 0; g_print_len = 0;
+            hx_preset_print(&p, collect_line, NULL);
+            CHECK(strstr(g_print_buf, "bands = 2\n") &&
+                  strstr(g_print_buf, "split = 3000.0\n") &&
+                  strstr(g_print_buf, "hi_mix = 7.50\n"),
+                  "two-band keys print (bands = 2, split = 3000.0, hi_mix = 7.50)");
+
+            const char *pa = "exc_harness_2b_old.exc", *pb = "exc_harness_2b_alias.exc";
+            const char *head =
+                "mode = mix1\nmeter = out\ninput = 0.00\nax_mix = 10.00\n"
+                "output = 0.00\nnoise = 0.00\nmains = off\nhp = 800.0\n"
+                "drive = 18.00\nbias = 0.350\nthresh = -42.0\nphase = 1250.0\n"
+                "oversample = 4\n";
+            FILE *fa = fopen(pa, "w"), *fb = fopen(pb, "w");
+            CHECK(fa && fb, "two-band old/alias preset files written");
+            if (fa && fb) {
+                fputs(head, fa);
+                fputs(head, fb);
+                fputs("bands = 2\nsplit_hz = 3200.0\nhi_mix = 2.50\n", fb);
+            }
+            if (fa) fclose(fa);
+            if (fb) fclose(fb);
+            HxPreset qa, qb;
+            err[0] = 0;
+            int ra = hx_preset_parse_file(pa, &qa, err, sizeof(err));
+            int rb = hx_preset_parse_file(pb, &qb, err, sizeof(err));
+            CHECK(ra == 0 && qa.bands == 1 && qa.split_hz == 2500.0f &&
+                  qa.hi_mix == 5.0f && rb == 0 && qb.bands == 2 &&
+                  fabsf(qb.split_hz - 3200.0f) < 0.06f && fabsf(qb.hi_mix - 2.5f) < 0.01f,
+                  "two-band old preset loads bands=1/split 2500/hi_mix 5 and "
+                  "split_hz alias parses (bands %d/%d)", qa.bands, qb.bands);
+            float *ro = render_two(&qa, 0.10, 0.10, total, 0);
+            float *r1 = render_two(&p_b1, 0.10, 0.10, total, 0);
+            int odiff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (ro[i] != r1[i]) ++odiff;
+            CHECK(odiff == 0,
+                  "two-band old preset renders exactly as bands=1 "
+                  "(%d differing samples)", odiff);
+            free(ro); free(r1);
+            remove(pa); remove(pb);
+        }
+        free(r_b1); free(r_both); free(r_lo); free(r_hi); free(r_hi5);
     }
 
     printf("\n%d checks, %d failures\n", checks, failures);
