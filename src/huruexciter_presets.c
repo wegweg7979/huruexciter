@@ -69,6 +69,8 @@ void hx_preset_default(HxPreset *p)
     p->thresh_db = -42.0f;
     p->phase_hz = 1250.0f;
     p->oversample = 4;
+    p->bb = 0.0f;
+    p->bb_freq = 110.0f;
 }
 
 void hx_preset_clamp(HxPreset *p)
@@ -88,6 +90,8 @@ void hx_preset_clamp(HxPreset *p)
     p->phase_hz = clampf(p->phase_hz, 400.0f, 4000.0f);
     if (p->oversample != 1 && p->oversample != 2 && p->oversample != 4)
         p->oversample = 4;
+    p->bb = clampf(p->bb, 0.0f, 10.0f);
+    p->bb_freq = clampf(p->bb_freq, 50.0f, 190.0f);
 }
 
 static char *trim(char *s)
@@ -168,6 +172,10 @@ int hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn)
             p->phase_hz = (float)atof(val);
         } else if (!strcmp(key, "oversample")) {
             p->oversample = atoi(val);
+        } else if (!strcmp(key, "bb")) {
+            p->bb = (float)atof(val);
+        } else if (!strcmp(key, "bb_freq")) {
+            p->bb_freq = (float)atof(val);
         } else {
             if (err) snprintf(err, errn, "%s:%d: unknown key '%s'", path, lineno, key);
             fclose(f);
@@ -220,6 +228,8 @@ int hx_preset_save_file(const char *path, const HxPreset *p)
     fprintf(f, "thresh = %.1f\n", (double)p->thresh_db);
     fprintf(f, "phase = %.1f\n", (double)p->phase_hz);
     fprintf(f, "oversample = %d\n", p->oversample);
+    fprintf(f, "bb = %.2f\n", (double)p->bb);
+    fprintf(f, "bb_freq = %.1f\n", (double)p->bb_freq);
     return fclose(f) == 0 ? 0 : -1;
 }
 
@@ -252,5 +262,9 @@ void hx_preset_print(const HxPreset *p, void (*out)(const char *line, void *ud),
     snprintf(line, sizeof(line), "phase = %.1f", (double)p->phase_hz);
     out(line, ud);
     snprintf(line, sizeof(line), "oversample = %d", p->oversample);
+    out(line, ud);
+    snprintf(line, sizeof(line), "bb = %.2f", (double)p->bb);
+    out(line, ud);
+    snprintf(line, sizeof(line), "bb_freq = %.1f", (double)p->bb_freq);
     out(line, ud);
 }

@@ -1,0 +1,16 @@
+# huruexciter - Big Bottom bass weight, clean parallel exciter (bb 7.5 @ 100 Hz)
+mode = mix1
+meter = out
+input = 0.00
+ax_mix = 4.00
+output = -2.00
+noise = 0.00
+mains = off
+hp = 800.0
+drive = 12.00
+bias = 0.350
+thresh = -42.0
+phase = 1250.0
+oversample = 4
+bb = 7.50
+bb_freq = 100.0

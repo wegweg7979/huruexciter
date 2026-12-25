@@ -132,6 +132,70 @@ int main(void)
         free(buf);
     }
 
+    /* live Big Bottom change ramps like ax_mix and settles; bb_freq is
+     * tuning and re-applies instantly through the topology path */
+    {
+        HxPreset base = p;
+        base.ax_mix = 0.0f;
+        base.bb = 0.0f;
+        base.bb_freq = 110.0f;
+        HxState st;
+        hx_init(&st, FS, 2);
+        hx_apply(&st, &base);
+        const int warm = 8192, n = 9600;
+        int total = warm + n;
+        float *buf = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+        for (int i = 0; i < total; ++i) {
+            double v = 0.25 * sin(2.0 * M_PI * 50.0 * i / FS);
+            buf[2 * i] = buf[2 * i + 1] = (float)v;
+        }
+        for (int pos = 0; pos < warm; pos += 128) {
+            int m = warm - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        float steady = 0.0f;
+        for (int i = warm - 512; i < warm; ++i) {
+            float d = fabsf(buf[2 * i] - buf[2 * i - 2]);
+            if (d > steady) steady = d;
+        }
+        double before_db = rms_db(buf + 2 * (warm - 4096), 4096);
+
+        HxPreset target = base;
+        target.bb = 10.0f;
+        hx_apply_rt(&st, &target);
+        for (int pos = warm; pos < total; pos += 128) {
+            int m = total - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        float maxjump = 0.0f;
+        for (int i = warm; i < total; ++i) {
+            float d = fabsf(buf[2 * i] - buf[2 * i - 2]);
+            if (d > maxjump) maxjump = d;
+        }
+        double after_db = rms_db(buf + 2 * (total - 4096), 4096);
+        CHECK(maxjump < steady * 1.8f + 0.002f,
+              "live bb 0 -> 10 ramps without clicks (max jump %.4f vs steady %.4f)",
+              maxjump, steady);
+        CHECK(after_db - before_db > 2.5,
+              "live bb 0 -> 10 settles boosted at 50 Hz (%.2f dB)", after_db - before_db);
+
+        /* bb_freq applies instantly (topology), output stays finite */
+        target.bb_freq = 190.0f;
+        hx_apply_rt(&st, &target);
+        float *buf2 = (float *)malloc(sizeof(float) * 2 * 4096);
+        for (int i = 0; i < 4096; ++i) {
+            double v = 0.25 * sin(2.0 * M_PI * 50.0 * i / FS);
+            buf2[2 * i] = buf2[2 * i + 1] = (float)v;
+        }
+        hx_process(&st, buf2, 4096);
+        int bad = 0;
+        for (int i = 0; i < 2 * 4096; ++i) if (!isfinite(buf2[i])) ++bad;
+        CHECK(st.cur.bb_freq == 190.0f && bad == 0,
+              "live bb_freq 110 -> 190 applies instantly (cur %.1f Hz, %d non-finite)",
+              (double)st.cur.bb_freq, bad);
+        free(buf); free(buf2);
+    }
+
     printf("\n%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

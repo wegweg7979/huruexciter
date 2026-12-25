@@ -9,6 +9,8 @@
  *     -> DC blocker
  *     -> MIX2 allpass at phase_hz (always running)
  *     -> mode blend with dry (aligned to oversampler latency)
+ *     -> + Big Bottom sidechain (dry_d -> LP -> resonant/phase stages ->
+ *        compressor; added only when bb > 0, so bb = 0 is bit-identical)
  *     -> + modeled hiss / mains hum
  *     -> * output gain
  *
@@ -31,6 +33,14 @@
 #define HX_NOISE_WHITE 0.00625f
 #define HX_NOISE_LP 0.65f
 #define HX_GATE_RANGE_DB 12.0f
+/* Big Bottom: the sidechain compressor saturates at HX_BB_REF * HX_BB_SCALE
+ * (0.07 * 2.4 = 0.168 at bb = 10), its envelope releases over 250 ms, and
+ * the resonant (Q = 18) + allpass (Q = 12) stages at bb_freq ring with a
+ * ~50 ms decay at 110 Hz - together the longer-bass/sustain behaviour. */
+#define HX_BB_REF     0.07f
+#define HX_BB_SCALE   0.24f  /* per unit of bb: 2.4 at bb = 10 */
+#define HX_BB_RES_Q   18.0
+#define HX_BB_AP_Q    12.0
 
 /* ---- halfband oversampler ----------------------------------------------
  * Copied from the hurusat halfband cascade (95-tap long stage next to the
@@ -128,6 +138,16 @@ static void bq_hp(HxBqC *c, double fc, double q, int fs)
     double cs = cos(w0), sn = sin(w0);
     double alpha = sn / (2.0 * q);
     bq_norm(c, (1 + cs) * 0.5, -(1 + cs), (1 + cs) * 0.5,
+            1 + alpha, -2 * cs, 1 - alpha);
+}
+
+static void bq_lp(HxBqC *c, double fc, double q, int fs)
+{
+    double f = clampd(fc, 10.0, 0.45 * fs);
+    double w0 = 2.0 * M_PI * f / fs;
+    double cs = cos(w0), sn = sin(w0);
+    double alpha = sn / (2.0 * q);
+    bq_norm(c, (1 - cs) * 0.5, 1 - cs, (1 - cs) * 0.5,
             1 + alpha, -2 * cs, 1 - alpha);
 }
 
@@ -286,6 +306,9 @@ static void design_filters(HxState *s, const HxPreset *p)
 {
     bq_hp(&s->hpf_tgt, (double)p->hp_hz, 0.7071067811865476, s->fs);
     design_mix2_allpass(&s->ap_tgt, &s->hpf_tgt, (double)p->phase_hz, s->fs);
+    bq_lp(&s->bb_lp_tgt, (double)p->bb_freq, 0.7071067811865476, s->fs);
+    bq_lp(&s->bb_res_tgt, (double)p->bb_freq, HX_BB_RES_Q, s->fs);
+    bq_allpass(&s->bb_ap_tgt, (double)p->bb_freq, HX_BB_AP_Q, s->fs);
 }
 
 static void reset_os_state(HxState *s)
@@ -305,6 +328,7 @@ void hx_apply(HxState *s, const HxPreset *in)
          p.phase_hz != s->cur.phase_hz);
     s->cur = p;
     s->tgt = p;
+    s->bb_smooth = p.bb;
     int k = 0;
     while ((1 << k) < p.oversample) k++;
     s->os_stages = k;
@@ -313,6 +337,9 @@ void hx_apply(HxState *s, const HxPreset *in)
     design_filters(s, &p);
     s->hpf_c = s->hpf_tgt;
     s->ap_c = s->ap_tgt;
+    s->bb_lp_c = s->bb_lp_tgt;
+    s->bb_res_c = s->bb_res_tgt;
+    s->bb_ap_c = s->bb_ap_tgt;
     if (changed_os) {
         /* avoid stale halfband history when the rate topology changes */
         reset_os_state(s);
@@ -337,6 +364,7 @@ static void blend_preset(HxPreset *d, const HxPreset *t, float a)
     BL(ax_mix);
     BL(output_db);
     BL(noise);
+    BL(bb);
 #undef BL
 }
 
@@ -345,7 +373,8 @@ static int preset_converged(const HxPreset *d, const HxPreset *t)
     return fabsf(d->input_db - t->input_db) < 1e-4f &&
            fabsf(d->ax_mix - t->ax_mix) < 1e-4f &&
            fabsf(d->output_db - t->output_db) < 1e-4f &&
-           fabsf(d->noise - t->noise) < 1e-4f;
+           fabsf(d->noise - t->noise) < 1e-4f &&
+           fabsf(d->bb - t->bb) < 1e-4f;
 }
 
 static void control_update(HxState *s)
@@ -355,6 +384,7 @@ static void control_update(HxState *s)
     int topo = t->mode != c->mode || t->mains_hz != c->mains_hz ||
                t->oversample != c->oversample ||
                t->hp_hz != c->hp_hz || t->phase_hz != c->phase_hz ||
+               t->bb_freq != c->bb_freq ||
                t->drive_db != c->drive_db || t->bias != c->bias ||
                t->thresh_db != c->thresh_db;
     if (topo) { hx_apply(s, t); return; }
@@ -437,10 +467,17 @@ static void process_chunk(HxState *s, float *buf, int frames,
     const float dc_R = 1.0f - (float)(2.0 * M_PI * 20.0 / (double)s->fs);
     const float env_att = (float)exp(-1.0 / (0.0008 * (double)s->fs));
     const float env_rel = (float)exp(-1.0 / (0.120 * (double)s->fs));
+    const float bb_env_att = env_att; /* 0.8 ms, as the exciter gate */
+    const float bb_env_rel = (float)exp(-1.0 / (0.250 * (double)s->fs));
+    const float bb_smooth_step = (float)(1.0 - exp(-1.0 / (0.002 * (double)s->fs)));
     const double hum_w = p->mains_hz == 50 || p->mains_hz == 60
         ? 2.0 * M_PI * (double)p->mains_hz / (double)s->fs : 0.0;
 
     for (int n = 0; n < frames; ++n) {
+        /* round the block-blended bb with a per-frame 2 ms one-pole so a
+         * live ramp has no 64-frame steps; a no-op for static presets
+         * (hx_apply sets bb_smooth = bb exactly) */
+        s->bb_smooth += (p->bb - s->bb_smooth) * bb_smooth_step;
         for (int c = 0; c < ch; ++c) {
             HxCh *cs = &s->c[c];
             float *px = &buf[(size_t)n * ch + c];
@@ -467,6 +504,27 @@ static void process_chunk(HxState *s, float *buf, int frames,
 
             /* dry path, aligned to the oversampler */
             float dry_d = delay_tick(&cs->dry_dl, x, s);
+
+            /* Big Bottom sidechain: tapped from the delay-aligned dry
+             * signal so it sums in phase with the main path. The filter
+             * state runs even at bb = 0 (only the mix is skipped below),
+             * so a live bb ramp starts from a settled sidechain. The
+             * soft compressor gain 1/sqrt(1+(env/ref)^2) boosts quiet
+             * lows most and bounds the sidechain at ref*scale. */
+            float bb_sig = 0.0f;
+            {
+                float v = bq_tick(&s->bb_lp_c, &cs->bb_lp, dry_d);
+                v = bq_tick(&s->bb_res_c, &cs->bb_res, v);
+                v = bq_tick(&s->bb_ap_c, &cs->bb_ap, v);
+                float a = fabsf(v);
+                cs->bb_env = a > cs->bb_env
+                    ? a + bb_env_att * (cs->bb_env - a)
+                    : a + bb_env_rel * (cs->bb_env - a);
+                float r = (float)(cs->bb_env * (1.0 / HX_BB_REF));
+                if (r > 1e4f) r = 1e4f;
+                float g = 1.0f / sqrtf(1.0f + r * r);
+                bb_sig = v * g * (s->bb_smooth * HX_BB_SCALE);
+            }
 
             float y;
             float ax_sig = 0.0f;
@@ -495,6 +553,11 @@ static void process_chunk(HxState *s, float *buf, int frames,
                 ax_sig = mix * wet;
                 break;
             }
+
+            /* Big Bottom mixes back into the main signal (all modes,
+             * before the analog add-ons and output gain); skipped
+             * entirely at bb = 0 so the output stays bit-identical. */
+            if (p->bb > 0.0f) y += bb_sig;
 
             /* modeled analog hiss */
             float nz = 0.0f;

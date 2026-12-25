@@ -38,6 +38,8 @@ static void usage(FILE *out)
         "  --thresh DB         harmonic gate threshold (-60..0 dBFS)\n"
         "  --phase HZ          MIX2 allpass centre (400..4000, default 1250)\n"
         "  --oversample N      harmonic creator oversampling: 1, 2 or 4\n"
+        "  --bb N              Big Bottom amount (0 = off .. 10, default 0)\n"
+        "  --bb-freq HZ        Big Bottom low-pass tune (50..190, default 110)\n"
         "  --rate HZ           sample rate for --raw / decode (1000..768000, default 48000)\n"
         "  --raw               raw f32le stereo on stdin -> stdout\n"
         "  --emit-conf         print the PipeWire filter-chain config block\n"
@@ -378,6 +380,10 @@ int main(int argc, char *argv[])
             p.phase_hz = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--oversample") && i + 1 < argc) {
             p.oversample = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--bb") && i + 1 < argc) {
+            p.bb = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--bb-freq") && i + 1 < argc) {
+            p.bb_freq = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--rate") && i + 1 < argc) {
             const char *rv = argv[++i];
             char *end = NULL;

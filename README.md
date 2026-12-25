@@ -38,6 +38,7 @@ in * input gain
   -> DC blocker
   -> MIX2 allpass (solved so HPF + allpass land at 180 deg at phase_hz)
   -> mode blend with dry (dry is delayed by the oversampler latency)
+  -> + Big Bottom sidechain (see below; added only when bb > 0)
   -> + modeled analog hiss / 50|60 Hz mains hum
   -> * output gain
 ```
@@ -74,6 +75,46 @@ sample-transparent bypass (0 differing samples), separate from `BP` mode.
   at 1 kHz, +5.94 dB at 4 kHz and +5.98 dB at 8 kHz at AX MIX 10, leaving
   100 Hz at −0.13 dB.
 
+### Big Bottom (low-frequency enhancer)
+
+The later-Aphex-units bass processor, as a preset/CLI model tuning (not on
+the hardware face): per channel, the delay-aligned dry signal (after the
+input gain, so it sums in phase with the main path) feeds a sidechain —
+tuneable low-pass → resonant sustain / allpass phase shaper → soft
+compressor — whose output is mixed back after the mode blend (all modes,
+before the analog hiss/hum and the output gain). Channels are fully
+independent (no cross-channel leak).
+
+- **Controls**: `bb` 0..10 (0 = off, default) is the amount (sidechain
+  scale `0.24·bb`, i.e. ×2.4 at 10); `bb_freq` 50..190 Hz (default 110) is
+  the low-pass tune. Preset keys `bb` / `bb_freq`, CLI `--bb` / `--bb-freq`.
+  `bb` blends over the ~10 ms control ramp like AX MIX (rounded per frame
+  so a live ramp has no steps); `bb_freq` is tuning and re-applies instantly.
+- **Filters** (all at `bb_freq`): a 2nd-order Butterworth low-pass
+  (Q 0.707), a resonant low-pass sustain stage (Q 18; its decay at 110 Hz
+  is ~52 ms) and a 2nd-order allpass phase shaper (Q 12). Together they are
+  a steep (24 dB/oct) low band with the phase transition at the tune freq.
+- **Compressor**: a peak envelope (0.8 ms attack, 250 ms release) drives
+  the soft gain `1/sqrt(1+(env/0.07)²)`. Quiet lows get nearly the full
+  ×2.4 sidechain gain; loud lows are compressed, and the sidechain
+  saturates near 0.17 amplitude, so peaks stay bounded.
+- **Off is off**: at `bb = 0` the sidechain mix is skipped entirely and the
+  output is bit-identical to a build without Big Bottom (the filter state
+  still tracks the input, so ramping `bb` up live starts settled).
+
+Measured on the clean baseline used by the harness (MIX1, AX MIX 0,
+input/output 0 dB, noise/hum off, oversampling 4×, 48 kHz, `bb_freq`
+110 Hz): at `bb = 10` a 50 Hz sine at −30 dBFS gains **+10.54 dB**, a
+1 kHz sine at −30 dBFS gains **+0.003 dB**, and the 50 Hz boost at
+−6 dBFS is only +2.00 dB (quiet lows boosted 8.55 dB more than loud ones).
+The response peaks near the tune frequency (+16.0 dB at 110 Hz, −30 dBFS,
+where the compressor keeps the absolute level bounded). A 50 Hz tone at
+0 dBFS peaks at 1.264 (incl. the onset). After a 100 ms 60 Hz burst at
+−12 dBFS, the 100–300 ms tail measures −40.51 dBFS RMS vs digital silence
+at `bb = 0` — the longer-bass sustain. The +10.54 dB figure is the same at
+44.1 / 48 / 96 kHz. Bundled preset `bass_bb.exc` exercises it (bb 7.5 at
+100 Hz over a clean MIX1 exciter).
+
 ### Model tuning (presets / CLI; fixed on the hardware face)
 
 The window exposes the hardware controls only. For sound design these
@@ -87,6 +128,8 @@ optional preset keys are available (also saved and parsed):
 | `thresh` | −60..0 dBFS | −42 | harmonic gate threshold |
 | `phase` | 400..4000 Hz | 1250 | MIX2 dip/phase centre |
 | `oversample` | 1, 2, 4 | 4 | harmonic-creator oversampling |
+| `bb` | 0..10 | 0 | Big Bottom amount (0 = off) |
+| `bb_freq` | 50..190 Hz | 110 | Big Bottom low-pass tune |
 
 ### Analog panel
 
@@ -120,8 +163,8 @@ The LADSPA plugin (`src/huruexciter_ladspa.c`) is a stereo class
   `$XDG_RUNTIME_DIR/huruexciter-<uid>.shared` (`$HURUEXCITER_SHARED`
   overrides) under a seqlock;
 - the plugin snapshots it at the top of every `run()` and calls
-  `hx_apply_rt()` when the sequence changed — continuous gains/AX MIX/noise
-  blend over ~10 ms (measured max sample jump 0.0327 vs 0.0334 steady when
+  `hx_apply_rt()` when the sequence changed — continuous gains/AX MIX/noise/
+  Big Bottom blend over ~10 ms (measured max sample jump 0.0327 vs 0.0334 steady when
   stepping output −9 dB; settles at −9.00 dB), topology changes apply on the
   next block. No PipeWire restart;
 - plugin output is bit-identical to the standalone CLI on the same preset
@@ -214,33 +257,46 @@ bias = 0.450
 thresh = -44.0
 phase = 1250.0
 oversample = 4
+bb = 0.00
+bb_freq = 110.0
 ```
 
 Bundled presets: `vocal`, `air` (factory default balance), `presence`
 (MIX2 dip), `vintage` (MIX2 + noise + 50 Hz hum), `bass` (420 Hz low-harmonic
-synthesis for small speakers), `aux` (100 % wet AX).
+synthesis for small speakers), `bass_bb` (Big Bottom at 100 Hz),
+`aux` (100 % wet AX).
 
 CLI overrides start from the selected preset: `--mode`, `--meter`,
 `--input-db`, `--ax-mix`, `--output-db`, `--noise`, `--mains off|50|60`,
-`--hp`, `--drive`, `--bias`, `--thresh`, `--phase`, `--oversample`.
+`--hp`, `--drive`, `--bias`, `--thresh`, `--phase`, `--oversample`,
+`--bb`, `--bb-freq`.
 
 ## Verification
 
 `bin/exc-check` (C side, all passing) covers:
 
-- `tools/exc_harness`: 32 numeric checks — AX high-pass −36.3 dB at 100 Hz /
+- `tools/exc_harness`: 49 numeric checks — AX high-pass −36.3 dB at 100 Hz /
   unity at 4 k and 12 k; AX ignores AX MIX (0 vs 10 bit-identical); MIX1
   low-end flat/HF boost and AX MIX 0 = dry; MIX2 dip at phase_hz, recovery
   above it and dip depth growing with mix; BP subtle THD; even+odd harmonics
   above threshold and clean below; MIX1 harmonics in the mix; gain accuracy ±18
   dB; oversampler latency centroids 0 / 47 / 54.5 and alias suppression
   (−9.9 → −43.8 dB); hiss level/determinism/L-R decorrelation; 50/60
-  Hz hum lines and clean off; extreme settings finite (peak 306).
+  Hz hum lines and clean off; extreme settings finite (peak 306); Big Bottom
+  at bb 0 bit-identical to a preset without the keys (and the MIX1 4 kHz
+  reference still +5.94 dB), bb 10 boosts 50 Hz −30 dBFS by +10.54 dB vs
+  bb 0 with 1 kHz at +0.003 dB, quiet-vs-loud 50 Hz diff 8.55 dB, 50 Hz
+  0 dBFS peak 1.264, 100–300 ms burst tail −40.51 dBFS vs silence, left-only
+  tone leaves R bit-identical, same boost at 44.1/48/96 kHz, and bb/bb_freq
+  clamp + save/parse/print round-trip.
 - `tools/hx_smooth_check`: first `hx_apply_rt` equals `hx_apply` bit-for-bit;
-  live output-gain and AX MIX changes ramp without clicks and settle.
-- CLI checks: all presets parse; every override appears in `--print-config`;
-  raw render of the `aux` preset adds H2/H3 harmonics to a 4 kHz tone; ffmpeg
-  wav→wav round-trip; emit-conf monitor/mic/system/label shapes.
+  live output-gain and AX MIX changes ramp without clicks and settle; a live
+  bb 0 → 10 change ramps click-free (max jump 0.0025 vs 0.0016 steady) and
+  settles +3.81 dB at 50 Hz, and bb_freq re-applies instantly.
+- CLI checks: all presets parse; every override (incl. `--bb`/`--bb-freq`)
+  appears in `--print-config`; raw render of the `aux` preset adds H2/H3
+  harmonics to a 4 kHz tone; raw Big Bottom render boosts 50 Hz and leaves
+  1 kHz; ffmpeg wav→wav round-trip; emit-conf monitor/mic/system/label shapes.
 - `tools/hx_host_check`: 21 checks — LADSPA descriptor id 25001,
   `huruexciter_ax`, 5 ports; plugin output bit-identical to CLI; live shared-
   file edit steps output by exactly −9.000 dB; bypass transparent and flag
@@ -255,7 +311,8 @@ CLI overrides start from the selected preset: `--mode`, `--meter`,
   monitor→native tap, source-mode mute, recorded-while-off, racked locks).
 
 `bin/gui-test` passes both Qt suites: model tests (defaults/clamping,
-undo/redo grouping, preset round-trip incl. tuning fields, shared round-trip,
+undo/redo grouping, preset round-trip incl. tuning fields and bb/bb_freq,
+shared round-trip,
 live engine with test noise and a WAV, chain/device dry-run, racked routing)
 and QML wiring tests (hardware face objects, clicking MODE/METER/MAINS,
 AX MIX dim in BP/AX, knob drag → shared file + single undo, demo VU meters
@@ -264,24 +321,22 @@ pickers lock). It also writes `build/smoke.png`.
 
 ## Notes / not doing yet
 
-- **Big Bottom** (the low-pass + compressor bass enhancer added to later
-  Aphex units) is not implemented; `bass.exc` uses the exciter path at a 420
-  Hz high-pass corner to synthesize low harmonics instead.
 - No external sidechain, mid/side split, linear-phase filters, band-split
   multiband exciter, or analog component modeling beyond hiss/hum.
 - Plugin latency is the harmonic-creator oversampler's 0/47/54.5 frames
   (1×/2×/4×); hosts/filter-chain do not compensate it. The ctl's
   `node.latency` request is a graph-quantum setting, not plugin PDC.
 - Preset keys not on the face (`hp`, `drive`, `bias`, `thresh`, `phase`,
-  `oversample`) apply instantly when changed; only the five face controls
-  (plus meter selection) are exposed in the window.
+  `oversample`, `bb_freq`) apply instantly when changed (`bb` blends like
+  AX MIX); only the five face controls (plus meter selection) are exposed
+  in the window, so Big Bottom is set from presets/CLI.
 
 ## Layout
 
 ```
 src/huruexciter_dsp.{c,h}      exciter DSP core: HPF, oversampled harmonic
                                creator, gate, DC blocker, MIX2 allpass,
-                               noise/hum, gain metering
+                               Big Bottom sidechain, noise/hum, gain metering
 src/huruexciter_presets.c      preset defaults/clamp/parser/printer
 src/huruexciter_shared.{c,h}   GUI <-> plugin mmap struct + seqlock helpers
 src/huruexciter_ladspa.c       LADSPA plugin (id 25001, label huruexciter_ax)

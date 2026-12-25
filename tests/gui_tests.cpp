@@ -164,6 +164,8 @@ void GuiTests::presetRoundTrip()
     p.thresh_db = -38.0f;
     p.phase_hz = 1100.0f;
     p.oversample = 2;
+    p.bb = 6.5f;
+    p.bb_freq = 140.0f;
     p.meter = HX_METER_AX;
     exc.setRawPreset(p);
 
@@ -185,6 +187,8 @@ void GuiTests::presetRoundTrip()
     QVERIFY(qAbs(got.bias - 0.45f) < 1e-3);
     QVERIFY(qAbs(got.thresh_db + 38.0f) < 1e-2);
     QVERIFY(qAbs(got.phase_hz - 1100.0f) < 1e-2);
+    QVERIFY(qAbs(got.bb - 6.5f) < 1e-3);
+    QVERIFY(qAbs(got.bb_freq - 140.0f) < 1e-2);
 }
 
 void GuiTests::sharedRoundTrip()

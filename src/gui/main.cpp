@@ -98,7 +98,8 @@ bool presetMatches(const HxPreset &a, const HxPreset &b)
            close(a.output_db, b.output_db) && close(a.noise, b.noise) &&
            close(a.hp_hz, b.hp_hz) && close(a.drive_db, b.drive_db) &&
            close(a.bias, b.bias) && close(a.thresh_db, b.thresh_db) &&
-           close(a.phase_hz, b.phase_hz);
+           close(a.phase_hz, b.phase_hz) && close(a.bb, b.bb) &&
+           close(a.bb_freq, b.bb_freq);
 }
 
 QString presetNameFor(const HxPreset &p)

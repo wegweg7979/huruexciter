@@ -14,6 +14,11 @@
  *
  * The analog panel add-ons are modeled too: hiss noise (off..orig) and
  * power-supply hum (off / 50 / 60 Hz).
+ *
+ * Big Bottom (bb, later Aphex units) is a per-channel low-frequency
+ * sidechain tapped from the delay-aligned dry signal (after the input
+ * gain): tuneable low-pass -> resonant sustain / allpass phase shaper ->
+ * compressor, mixed back after the mode blend. bb = 0 bypasses it.
  */
 #ifndef HURUEXCITER_DSP_H
 #define HURUEXCITER_DSP_H
@@ -58,6 +63,8 @@ typedef struct {
     float thresh_db;     /* harmonic gate threshold (-60..0 dBFS) */
     float phase_hz;      /* MIX2 allpass centre (400..4000 Hz) */
     int oversample;      /* harmonic-creator oversampling: 1, 2 or 4 */
+    float bb;            /* Big Bottom amount (0..10, 0 = off) */
+    float bb_freq;       /* Big Bottom low-pass tune (50..190 Hz) */
 } HxPreset;
 
 /* ---- biquads ------------------------------------------------------------ */
@@ -83,6 +90,8 @@ typedef struct {
 typedef struct {
     HxBqS hpf;
     HxBqS ap;
+    HxBqS bb_lp, bb_res, bb_ap; /* Big Bottom sidechain filters */
+    double bb_env;              /* Big Bottom compressor envelope */
     double dc_x1, dc_y1;       /* wet DC blocker */
     double bp_dc_x1, bp_dc_y1; /* BP coloration DC blocker */
     double gate_env;           /* peak envelope of the high-passed band */
@@ -98,9 +107,13 @@ typedef struct {
     int fs, ch;
     HxPreset cur, tgt;
     int rt_ready, rt_active;
+    float bb_smooth; /* per-frame smoothing of cur.bb (rounds the 64-frame
+                      * control steps for a click-free live bb ramp) */
 
     HxBqC hpf_c, ap_c;
     HxBqC hpf_tgt, ap_tgt;
+    HxBqC bb_lp_c, bb_res_c, bb_ap_c;
+    HxBqC bb_lp_tgt, bb_res_tgt, bb_ap_tgt;
     int os_stages;
     double dry_lat;
     /* delay-line alignment: integer samples + fractional weights */
