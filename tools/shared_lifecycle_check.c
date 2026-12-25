@@ -171,6 +171,49 @@ int main(void)
     CHECK(access(missing, F_OK) != 0, "create=0 created the file");
     printf("ok  create=0 on missing returns NULL without creating\n");
 
+    /* 5. old-schema (HXE2, schema 2) file: backed up, reset to the new
+     * default preset (the stereo field grew HxPreset) */
+    {
+        char path5[512];
+        snprintf(path5, sizeof(path5), "/tmp/hx-life5-%d.shared", (int)getpid());
+        unlink(path5);
+        int fd = open(path5, O_RDWR | O_CREAT | O_TRUNC, 0600);
+        CHECK(fd >= 0, "create old-schema file");
+        if (fd >= 0) {
+            HxShared old;
+            memset(&old, 0, sizeof(old));
+            old.magic = 0x48584532u; /* "HXE2" */
+            old.schema = 2;
+            old.preset = p; /* ax_mix 6.25 in the old layout */
+            ssize_t wn = write(fd, &old, sizeof(old));
+            CHECK(wn == (ssize_t)sizeof(old), "write old-schema file");
+            close(fd);
+        }
+        HxShared *sh5 = hx_shared_open(path5, 1);
+        CHECK(sh5 != NULL, "open old-schema file with create=1");
+        if (sh5) {
+            HxPreset d;
+            hx_preset_default(&d);
+            CHECK(sh5->magic == HX_SHARED_MAGIC && sh5->schema == HX_SCHEMA &&
+                  sh5->preset.ax_mix == d.ax_mix && sh5->preset.stereo == d.stereo,
+                  "old-schema file reset to new defaults (schema %u, ax_mix %.2f)",
+                  sh5->schema, (double)sh5->preset.ax_mix);
+            printf("ok  old HXE2 file backed up and reset to HXE3 defaults\n");
+            hx_shared_close(sh5);
+        }
+        CHECK(count_backups(path5) == 1, "old-schema file was not backed up (%d)",
+              count_backups(path5));
+        unlink(path5);
+        char pat5[700];
+        snprintf(pat5, sizeof(pat5), "%s.bak.*", path5);
+        glob_t g3;
+        memset(&g3, 0, sizeof(g3));
+        if (glob(pat5, 0, NULL, &g3) == 0) {
+            for (size_t i = 0; i < g3.gl_pathc; ++i) unlink(g3.gl_pathv[i]);
+        }
+        if (g3.gl_pathc) globfree(&g3);
+    }
+
     unlink(path);
     char pat[700];
     snprintf(pat, sizeof(pat), "%s.bak.*", path);

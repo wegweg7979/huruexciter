@@ -27,7 +27,9 @@ bash bin/exc-check          # numeric + CLI + LADSPA + private PipeWire + ctl ch
 
 ## What it does
 
-Signal path per channel, frame-major:
+Signal path per channel, frame-major (with `stereo = ms` the channels are
+M and S, and the hiss/hum add-ons stay in the L/R domain — see
+“Mid/side stereo” below):
 
 ```
 in * input gain
@@ -115,6 +117,52 @@ at `bb = 0` — the longer-bass sustain. The +10.54 dB figure is the same at
 44.1 / 48 / 96 kHz. Bundled preset `bass_bb.exc` exercises it (bb 7.5 at
 100 Hz over a clean MIX1 exciter).
 
+### Mid/side stereo (`stereo = ms`)
+
+A preset/CLI model tuning (not on the hardware face), like Big Bottom:
+`stereo = lr|ms` (default `lr`, the existing per-channel behaviour; a
+preset file without the key loads as `lr`, and an unknown preset value
+clamps to `lr`). CLI: `--stereo lr|ms`. It is a topology change, so a
+live switch applies instantly on the next block (like mode/oversample),
+not in the ~10 ms blend.
+
+In `ms` mode each frame's stereo pair is transformed to
+M = (L+R)/2 (channel 0) and S = (L−R)/2 (channel 1); the whole exciter
+path — input gain, HPF, gate envelope / oversampled harmonic creator,
+DC blocker, MIX2 allpass, the BP/MIX1/MIX2/AX mode blend and the Big
+Bottom sidechain — runs on M/S through exactly the per-channel state
+machinery LR mode uses on L/R. The processed pair is reconstructed
+L = M′ + S′, R = M′ − S′ (the linear output gain applies equivalently
+in either domain). Because the shaper and gate act per channel, the
+order matters once the path is nonlinear: excitement is driven by the
+mid and side energies separately, not by L and R. Mono (`ch == 1`)
+ignores the setting.
+
+The modeled hiss and mains hum stay in the L/R domain: they are added
+to the reconstructed L/R outputs from the same per-channel generators
+(seeds, hiss colouring one-pole, hum phase) LR mode uses, so toggling
+`stereo` never changes the noise model — on silence the hiss+hum output
+is bit-identical in both modes. The VU metering likewise reports L/R.
+`stereo = lr` (the default) renders bit-identically to a build without
+the mode (no transform is applied).
+
+Measured (MIX1, input/output 0 dB, noise/hum off, oversampling 4×,
+48 kHz; probe L = A + B, R = A − B with A a 1 kHz tone at 0.20 and B a
+4 kHz tone at 0.15): in the linear setting (AX MIX 0) the MS output
+matches LR to a max diff of 5.96e-08. At AX MIX 7 / drive 14 dB the MS
+render equals the LR engine fed (A, B) and recombined a′+b′ / a′−b′ to
+a max diff of 4.68e-07 (−116.9 dB rel. RMS) — and the same holds with
+Big Bottom on M/S (50 Hz A, bb 7.5 at 110 Hz: max diff 4.92e-07). The
+LR render of the same input differs from MS by an RMS diff of 0.0247
+(−20.05 dB rel.) in that nonlinear setting. A mono input (L == R) keeps
+L == R exactly and a pure-side input (L = −R) keeps L == −R exactly in
+MS (MIX1, noise/hum off — the zero-preserving path; BP's shaper has a
+zero-input offset, so that symmetry is not claimed for BP). A live
+lr → ms → lr switch settles finite with no NaNs (settled level back at
+the LR warm-up level). The shared-state schema bumped HXE2 → HXE3
+(schema 3) for the new field; an old shared file is backed up and reset
+to defaults, as with a corrupt file.
+
 ### Model tuning (presets / CLI; fixed on the hardware face)
 
 The window exposes the hardware controls only. For sound design these
@@ -128,6 +176,7 @@ optional preset keys are available (also saved and parsed):
 | `thresh` | −60..0 dBFS | −42 | harmonic gate threshold |
 | `phase` | 400..4000 Hz | 1250 | MIX2 dip/phase centre |
 | `oversample` | 1, 2, 4 | 4 | harmonic-creator oversampling |
+| `stereo` | `lr`, `ms` | `lr` | stereo processing: L/R or mid/side (see above) |
 | `bb` | 0..10 | 0 | Big Bottom amount (0 = off) |
 | `bb_freq` | 50..190 Hz | 110 | Big Bottom low-pass tune |
 
@@ -257,6 +306,7 @@ bias = 0.450
 thresh = -44.0
 phase = 1250.0
 oversample = 4
+stereo = lr
 bb = 0.00
 bb_freq = 110.0
 ```
@@ -269,13 +319,13 @@ synthesis for small speakers), `bass_bb` (Big Bottom at 100 Hz),
 CLI overrides start from the selected preset: `--mode`, `--meter`,
 `--input-db`, `--ax-mix`, `--output-db`, `--noise`, `--mains off|50|60`,
 `--hp`, `--drive`, `--bias`, `--thresh`, `--phase`, `--oversample`,
-`--bb`, `--bb-freq`.
+`--stereo`, `--bb`, `--bb-freq`.
 
 ## Verification
 
 `bin/exc-check` (C side, all passing) covers:
 
-- `tools/exc_harness`: 49 numeric checks — AX high-pass −36.3 dB at 100 Hz /
+- `tools/exc_harness`: 63 numeric checks — AX high-pass −36.3 dB at 100 Hz /
   unity at 4 k and 12 k; AX ignores AX MIX (0 vs 10 bit-identical); MIX1
   low-end flat/HF boost and AX MIX 0 = dry; MIX2 dip at phase_hz, recovery
   above it and dip depth growing with mix; BP subtle THD; even+odd harmonics
@@ -288,22 +338,33 @@ CLI overrides start from the selected preset: `--mode`, `--meter`,
   bb 0 with 1 kHz at +0.003 dB, quiet-vs-loud 50 Hz diff 8.55 dB, 50 Hz
   0 dBFS peak 1.264, 100–300 ms burst tail −40.51 dBFS vs silence, left-only
   tone leaves R bit-identical, same boost at 44.1/48/96 kHz, and bb/bb_freq
-  clamp + save/parse/print round-trip.
+  clamp + save/parse/print round-trip; mid/side linear commutation
+  (max diff 5.96e-08), the M/S decomposition recombining to the LR result
+  (4.68e-07, also 4.92e-07 with Big Bottom on M/S), the nonlinear
+  discriminator (rms diff 0.0247 / −20.05 dB rel), exact mono/pure-side
+  symmetry in MIX1, bit-identical hiss+hum on silence, ch==1 passthrough,
+  and stereo clamp + old-file/unknown-value + save/parse/print round-trip.
 - `tools/hx_smooth_check`: first `hx_apply_rt` equals `hx_apply` bit-for-bit;
   live output-gain and AX MIX changes ramp without clicks and settle; a live
   bb 0 → 10 change ramps click-free (max jump 0.0025 vs 0.0016 steady) and
-  settles +3.81 dB at 50 Hz, and bb_freq re-applies instantly.
-- CLI checks: all presets parse; every override (incl. `--bb`/`--bb-freq`)
-  appears in `--print-config`; raw render of the `aux` preset adds H2/H3
-  harmonics to a 4 kHz tone; raw Big Bottom render boosts 50 Hz and leaves
-  1 kHz; ffmpeg wav→wav round-trip; emit-conf monitor/mic/system/label shapes.
+  settles +3.81 dB at 50 Hz, bb_freq re-applies instantly, and a live
+  stereo lr → ms → lr switch applies instantly (topology), stays finite
+  and settles back to the warm-up level (−15.24 dBFS).
+- CLI checks: all presets parse; every override (incl. `--stereo`,
+  `--bb`/`--bb-freq`) appears in `--print-config`; raw render of the `aux`
+  preset adds H2/H3 harmonics to a 4 kHz tone; raw Big Bottom render
+  boosts 50 Hz and leaves 1 kHz; raw mid/side render commutes in the
+  linear setting, differs nonlinearly (rms diff 0.0247), and leaves the
+  silence hiss+hum bit-identical; ffmpeg wav→wav round-trip; emit-conf
+  monitor/mic/system/label shapes.
 - `tools/hx_host_check`: 21 checks — LADSPA descriptor id 25001,
   `huruexciter_ax`, 5 ports; plugin output bit-identical to CLI; live shared-
   file edit steps output by exactly −9.000 dB; bypass transparent and flag
   published/cleared; per-channel in/out/ax levels+peaks and 96 spectrum bins
   published; deactivate clears running.
-- `tools/shared_lifecycle_check`: 31 checks — create/default, reopen,
-  short-file extension, corrupt backup/reset, `create=0` untouched/missing.
+- `tools/shared_lifecycle_check`: 36 checks — create/default, reopen,
+  short-file extension, corrupt backup/reset, `create=0` untouched/missing,
+  and an old HXE2/schema-2 file backed up and reset to the HXE3 defaults.
 - `bin/chain-check`: private PipeWire host accepts the emitted config, maps
   Bypass as control 0 and audio ports 0/1 in, 2/3 out.
 - `bin/ctl-check`: full `huruexciter-ctl` dry-run suite (on/off/use/unuse,
@@ -311,8 +372,8 @@ CLI overrides start from the selected preset: `--mode`, `--meter`,
   monitor→native tap, source-mode mute, recorded-while-off, racked locks).
 
 `bin/gui-test` passes both Qt suites: model tests (defaults/clamping,
-undo/redo grouping, preset round-trip incl. tuning fields and bb/bb_freq,
-shared round-trip,
+undo/redo grouping, preset round-trip incl. tuning fields, bb/bb_freq and
+stereo, shared round-trip incl. stereo,
 live engine with test noise and a WAV, chain/device dry-run, racked routing)
 and QML wiring tests (hardware face objects, clicking MODE/METER/MAINS,
 AX MIX dim in BP/AX, knob drag → shared file + single undo, demo VU meters
@@ -321,22 +382,24 @@ pickers lock). It also writes `build/smoke.png`.
 
 ## Notes / not doing yet
 
-- No external sidechain, mid/side split, linear-phase filters, band-split
-  multiband exciter, or analog component modeling beyond hiss/hum.
+- No external sidechain, linear-phase filters, band-split multiband
+  exciter, or analog component modeling beyond hiss/hum.
 - Plugin latency is the harmonic-creator oversampler's 0/47/54.5 frames
   (1×/2×/4×); hosts/filter-chain do not compensate it. The ctl's
   `node.latency` request is a graph-quantum setting, not plugin PDC.
 - Preset keys not on the face (`hp`, `drive`, `bias`, `thresh`, `phase`,
-  `oversample`, `bb_freq`) apply instantly when changed (`bb` blends like
-  AX MIX); only the five face controls (plus meter selection) are exposed
-  in the window, so Big Bottom is set from presets/CLI.
+  `oversample`, `stereo`, `bb_freq`) apply instantly when changed (`bb`
+  blends like AX MIX); only the five face controls (plus meter selection)
+  are exposed in the window, so Big Bottom and mid/side are set from
+  presets/CLI.
 
 ## Layout
 
 ```
 src/huruexciter_dsp.{c,h}      exciter DSP core: HPF, oversampled harmonic
                                creator, gate, DC blocker, MIX2 allpass,
-                               Big Bottom sidechain, noise/hum, gain metering
+                               Big Bottom sidechain, mid/side transform,
+                               noise/hum, gain metering
 src/huruexciter_presets.c      preset defaults/clamp/parser/printer
 src/huruexciter_shared.{c,h}   GUI <-> plugin mmap struct + seqlock helpers
 src/huruexciter_ladspa.c       LADSPA plugin (id 25001, label huruexciter_ax)

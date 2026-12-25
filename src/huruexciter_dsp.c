@@ -14,6 +14,12 @@
  *     -> + modeled hiss / mains hum
  *     -> * output gain
  *
+ * With stereo = ms the pair is first transformed to M = (L+R)/2 (channel
+ * 0) and S = (L-R)/2 (channel 1); the whole path above (input gain through
+ * the mode blend and Big Bottom) runs on M/S and the pair is reconstructed
+ * L = M' + S', R = M' - S'. Only the hiss/hum add-ons and the output gain
+ * stay in the L/R domain (same per-channel generators as LR).
+ *
  * The harmonic creator is normalized to unity small-signal slope so quiet
  * material below the gate threshold passes through the exciter band cleanly.
  */
@@ -382,7 +388,7 @@ static void control_update(HxState *s)
     const HxPreset *t = &s->tgt;
     const HxPreset *c = &s->cur;
     int topo = t->mode != c->mode || t->mains_hz != c->mains_hz ||
-               t->oversample != c->oversample ||
+               t->oversample != c->oversample || t->stereo != c->stereo ||
                t->hp_hz != c->hp_hz || t->phase_hz != c->phase_hz ||
                t->bb_freq != c->bb_freq ||
                t->drive_db != c->drive_db || t->bias != c->bias ||
@@ -473,17 +479,36 @@ static void process_chunk(HxState *s, float *buf, int frames,
     const double hum_w = p->mains_hz == 50 || p->mains_hz == 60
         ? 2.0 * M_PI * (double)p->mains_hz / (double)s->fs : 0.0;
 
+    const int ms = ch == 2 && p->stereo == HX_STEREO_MS;
     for (int n = 0; n < frames; ++n) {
         /* round the block-blended bb with a per-frame 2 ms one-pole so a
          * live ramp has no 64-frame steps; a no-op for static presets
          * (hx_apply sets bb_smooth = bb exactly) */
         s->bb_smooth += (p->bb - s->bb_smooth) * bb_smooth_step;
+
+        /* input gain in the L/R domain, then (in MS mode) the mid/side
+         * transform: internal channel 0 carries M, channel 1 carries S,
+         * through exactly the per-channel machinery LR mode uses on L/R.
+         * Mono (ch == 1) ignores the stereo setting. */
+        float x_lr[HX_MAX_CH] = {0.0f, 0.0f};
+        float x_int[HX_MAX_CH] = {0.0f, 0.0f};
+        for (int c = 0; c < ch; ++c) {
+            float raw = buf[(size_t)n * ch + c];
+            if (!isfinite(raw)) raw = 0.0f;
+            x_lr[c] = raw * in_gain;
+        }
+        if (ms) {
+            x_int[0] = 0.5f * (x_lr[0] + x_lr[1]);
+            x_int[1] = 0.5f * (x_lr[0] - x_lr[1]);
+        } else {
+            for (int c = 0; c < ch; ++c) x_int[c] = x_lr[c];
+        }
+
+        float y_int[HX_MAX_CH] = {0.0f, 0.0f};
+        float ax_int[HX_MAX_CH] = {0.0f, 0.0f};
         for (int c = 0; c < ch; ++c) {
             HxCh *cs = &s->c[c];
-            float *px = &buf[(size_t)n * ch + c];
-            float raw = *px;
-            if (!isfinite(raw)) raw = 0.0f;
-            float x = raw * in_gain;
+            float x = x_int[c];
 
             /* exciter band + envelope/gate */
             float h = bq_tick(&s->hpf_c, &cs->hpf, x);
@@ -559,6 +584,36 @@ static void process_chunk(HxState *s, float *buf, int frames,
              * entirely at bb = 0 so the output stays bit-identical. */
             if (p->bb > 0.0f) y += bb_sig;
 
+            y_int[c] = y;
+            ax_int[c] = ax_sig;
+        }
+
+        /* Reconstruct the L/R pair (a pass-through copy in LR/mono mode,
+         * which keeps the LR arithmetic below bit-identical to before).
+         * The output gain is linear, so applying it after reconstruction
+         * here is the M/S-domain output gain of the path above. */
+        float y_lr[HX_MAX_CH] = {0.0f, 0.0f};
+        float ax_lr[HX_MAX_CH] = {0.0f, 0.0f};
+        if (ms) {
+            y_lr[0] = y_int[0] + y_int[1];
+            y_lr[1] = y_int[0] - y_int[1];
+            ax_lr[0] = ax_int[0] + ax_int[1];
+            ax_lr[1] = ax_int[0] - ax_int[1];
+        } else {
+            for (int c = 0; c < ch; ++c) { y_lr[c] = y_int[c]; ax_lr[c] = ax_int[c]; }
+        }
+
+        /* The analog add-ons stay in the L/R domain: channel c's noise
+         * generator and hum phase are the same ones LR mode uses for
+         * channel c, whatever the exciter path just processed, so
+         * toggling stereo never changes the hiss/hum sequence. Metering
+         * is likewise reported in the L/R domain. */
+        for (int c = 0; c < ch; ++c) {
+            HxCh *cs = &s->c[c];
+            float *px = &buf[(size_t)n * ch + c];
+            float x = x_lr[c];
+            float ax_sig = ax_lr[c];
+
             /* modeled analog hiss */
             float nz = 0.0f;
             if (noise_amp > 0.0f) {
@@ -576,7 +631,7 @@ static void process_chunk(HxState *s, float *buf, int frames,
                 if (cs->hum_phase > 2.0 * M_PI) cs->hum_phase -= 2.0 * M_PI;
             }
 
-            float out = (y + nz + hum) * out_gain;
+            float out = (y_lr[c] + nz + hum) * out_gain;
             if (!isfinite(out)) out = 0.0f;
             *px = out;
 

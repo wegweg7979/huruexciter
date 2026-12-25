@@ -196,6 +196,66 @@ int main(void)
         free(buf); free(buf2);
     }
 
+    /* live stereo (lr <-> ms) switch is a topology change like mode: it
+     * applies instantly (not in the ~10 ms blend), the per-channel state
+     * carries over and reinterprets as M/S, and the output stays finite
+     * and settles again */
+    {
+        HxPreset base = p;
+        base.stereo = HX_STEREO_LR;
+        HxState st;
+        hx_init(&st, FS, 2);
+        hx_apply(&st, &base);
+        const int warm = 8192, settle = 9600, back = 9600;
+        int total = warm + settle + back;
+        float *buf = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+        for (int i = 0; i < total; ++i) {
+            double l = 0.20 * sin(2.0 * M_PI * 1000.0 * i / FS);
+            double r = 0.15 * sin(2.0 * M_PI * 4000.0 * i / FS);
+            buf[2 * i] = (float)l;
+            buf[2 * i + 1] = (float)r;
+        }
+        for (int pos = 0; pos < warm; pos += 128) {
+            int m = warm - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        double before_db = rms_db(buf + 2 * (warm - 4096), 4096);
+
+        HxPreset target = base;
+        target.stereo = HX_STEREO_MS;
+        hx_apply_rt(&st, &target);
+        hx_process(&st, buf + 2 * warm, 64); /* one control block */
+        int instant = (st.cur.stereo == HX_STEREO_MS);
+        for (int pos = warm + 64; pos < warm + settle; pos += 128) {
+            int m = warm + settle - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        int bad = 0;
+        for (int i = warm; i < warm + settle; ++i)
+            if (!isfinite(buf[2 * i]) || !isfinite(buf[2 * i + 1])) ++bad;
+        double ms_db = rms_db(buf + 2 * (warm + settle - 4096), 4096);
+        CHECK(instant && bad == 0,
+              "live stereo lr -> ms applies instantly (cur %d after one block, "
+              "%d non-finite)", st.cur.stereo, bad);
+
+        target.stereo = HX_STEREO_LR;
+        hx_apply_rt(&st, &target);
+        for (int pos = warm + settle; pos < total; pos += 128) {
+            int m = total - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        bad = 0;
+        for (int i = warm + settle; i < total; ++i)
+            if (!isfinite(buf[2 * i]) || !isfinite(buf[2 * i + 1])) ++bad;
+        double lr_db = rms_db(buf + 2 * (total - 4096), 4096);
+        CHECK(st.cur.stereo == HX_STEREO_LR && bad == 0 &&
+              isfinite(ms_db) && isfinite(lr_db) && lr_db > -60.0,
+              "live stereo ms -> lr settles finite (cur %d, %d non-finite, "
+              "settled %.2f dBFS vs %.2f dBFS in LR warm-up)",
+              st.cur.stereo, bad, lr_db, before_db);
+        free(buf);
+    }
+
     printf("\n%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

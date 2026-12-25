@@ -23,7 +23,7 @@ echo "== CLI overrides show up in print-config"
 ./huruexciter --print-config --preset vintage --mode ax --ax-mix 3.5 \
     --input-db -2 --output-db 1.5 --noise 4 --mains 60 --hp 900 \
     --drive 15 --bias 0.5 --thresh -38 --phase 1100 --oversample 2 \
-    --bb 7.5 --bb-freq 140 > "$tmp/ov.txt"
+    --stereo ms --bb 7.5 --bb-freq 140 > "$tmp/ov.txt"
 grep -q '^mode = ax$' "$tmp/ov.txt" \
     && grep -q '^ax_mix = 3.50$' "$tmp/ov.txt" \
     && grep -q '^input = -2.00$' "$tmp/ov.txt" \
@@ -36,6 +36,7 @@ grep -q '^mode = ax$' "$tmp/ov.txt" \
     && grep -q '^thresh = -38.0$' "$tmp/ov.txt" \
     && grep -q '^phase = 1100.0$' "$tmp/ov.txt" \
     && grep -q '^oversample = 2$' "$tmp/ov.txt" \
+    && grep -q '^stereo = ms$' "$tmp/ov.txt" \
     && grep -q '^bb = 7.50$' "$tmp/ov.txt" \
     && grep -q '^bb_freq = 140.0$' "$tmp/ov.txt" \
     || { echo "FAIL: overrides missing from print-config:"; cat "$tmp/ov.txt"; exit 1; }
@@ -109,6 +110,47 @@ d1k = 20 * math.log10(amp(load(tmp + '/in1k_bb10.raw'), 1000, 24000, 24000)
                       / amp(load(tmp + '/in1k_bb0.raw'), 1000, 24000, 24000))
 print(f"ok  CLI Big Bottom: 50 Hz -30 dBFS {d50:+.2f} dB, 1 kHz {d1k:+.3f} dB (bb 10 vs 0)")
 assert d50 > 6.0 and abs(d1k) <= 1.0
+PY
+
+echo "== CLI raw: mid/side (linear commutes, nonlinear differs, hiss/hum stay L/R)"
+python3 - "$tmp" <<'PY'
+import math, sys, array
+tmp = sys.argv[1]
+fs, n = 48000, 48000
+st = array.array('f', [0.0] * (2 * n))
+for i in range(n):
+    a = 0.20 * math.sin(2 * math.pi * 1000 * i / fs)
+    b = 0.15 * math.sin(2 * math.pi * 4000 * i / fs)
+    st[2 * i] = a + b; st[2 * i + 1] = a - b
+open(tmp + '/inms.raw', 'wb').write(st.tobytes())
+open(tmp + '/sil.raw', 'wb').write(bytes(4 * 2 * 4800))
+PY
+for s in lr ms; do
+    ./huruexciter --raw --rate 48000 --mode mix1 --ax-mix 0 --input-db 0 \
+        --output-db 0 --noise 0 --bb 0 --stereo $s < "$tmp/inms.raw" > "$tmp/ms_lin_$s.raw"
+    ./huruexciter --raw --rate 48000 --mode mix1 --ax-mix 7 --drive 14 --input-db 0 \
+        --output-db 0 --noise 0 --bb 0 --stereo $s < "$tmp/inms.raw" > "$tmp/ms_nl_$s.raw"
+    ./huruexciter --raw --rate 48000 --mode mix1 --ax-mix 7 --input-db 0 \
+        --output-db 0 --noise 10 --mains 50 --stereo $s < "$tmp/sil.raw" > "$tmp/ms_sil_$s.raw"
+done
+cmp "$tmp/ms_sil_lr.raw" "$tmp/ms_sil_ms.raw" \
+    && echo "ok  CLI mid/side: silence hiss+hum identical lr vs ms" \
+    || { echo "FAIL: mid/side changed the L/R hiss/hum on silence"; exit 1; }
+python3 - "$tmp" <<'PY'
+import sys, array, math
+tmp = sys.argv[1]
+def load(p):
+    a = array.array('f'); a.frombytes(open(p, 'rb').read()); return a
+lin_lr, lin_ms = load(tmp + '/ms_lin_lr.raw'), load(tmp + '/ms_lin_ms.raw')
+mx = max(abs(a - b) for a, b in zip(lin_lr, lin_ms))
+print(f"ok  CLI mid/side linear (MIX1 AX MIX 0): max diff {mx:.2e}")
+assert mx < 1e-6
+nl_lr, nl_ms = load(tmp + '/ms_nl_lr.raw'), load(tmp + '/ms_nl_ms.raw')
+ed = sum((a - b) ** 2 for a, b in zip(nl_lr, nl_ms))
+er = sum(b * b for b in nl_ms)
+rmsd = math.sqrt(ed / len(nl_lr)); rel = 10 * math.log10(ed / (er + 1e-30))
+print(f"ok  CLI mid/side nonlinear (MIX1 ax 7, drive 14): rms diff {rmsd:.4f} ({rel:+.2f} dB rel)")
+assert rmsd > 0.005 and rel < -10.0
 PY
 
 echo "== ffmpeg round-trip: wav in -> wav out"

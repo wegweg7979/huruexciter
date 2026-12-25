@@ -6,7 +6,11 @@
  * clean below it, noise/hum levels and spectra, gain accuracy, oversampler
  * latency/aliasing, bounded extreme settings, and the Big Bottom sidechain
  * (bb = 0 identity, low boost/selectivity, level dependence, bounded peaks,
- * sustain tail, per-channel isolation, rate scaling, preset keys).
+ * sustain tail, per-channel isolation, rate scaling, preset keys), and
+ * the mid/side stereo mode (linear commutation, the M/S decomposition
+ * recombining to the LR result, a nonlinear discriminator, exact
+ * mono/pure-side symmetry, hiss/hum kept in the L/R domain, mono-channel
+ * passthrough, and the stereo preset key).
  */
 #include "huruexciter_dsp.h"
 
@@ -637,6 +641,275 @@ int main(void)
                   strstr(g_print_buf, "bb_freq = 140.0\n"),
                   "Big Bottom keys print (bb = 7.50, bb_freq = 140.0)");
         }
+    }
+
+    /* ---- mid/side stereo (stereo = ms) ----
+     * Probe signal: A (1 kHz, 0.20) and B (4 kHz, 0.15) combined as a true
+     * stereo input L = A + B, R = A - B, so M = A and S = B exactly. Clean
+     * baseline unless a check says otherwise: MIX1, input/output 0 dB,
+     * noise/hum off, bb 0, 48 kHz. */
+    {
+        const int total = 48000; /* 1 s */
+        float *in_st = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+        float *in_ab = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+        float *ba = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+        float *bu = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+        float *bc = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+        for (int i = 0; i < total; ++i) {
+            double a = 0.20 * sin(2.0 * M_PI * 1000.0 * i / FS);
+            double b = 0.15 * sin(2.0 * M_PI * 4000.0 * i / FS);
+            in_st[2 * i] = (float)(a + b);
+            in_st[2 * i + 1] = (float)(a - b);
+            in_ab[2 * i] = (float)a;
+            in_ab[2 * i + 1] = (float)b;
+        }
+
+        /* linear chain: MIX1 at AX MIX 0 is the (delayed) dry signal, and
+         * a linear path commutes with the M/S transform, so MS = LR. */
+        {
+            HxPreset plr = base, pms = base;
+            plr.mode = pms.mode = HX_MODE_MIX1;
+            plr.ax_mix = pms.ax_mix = 0.0f;
+            plr.bb = pms.bb = 0.0f;
+            plr.stereo = HX_STEREO_LR; pms.stereo = HX_STEREO_MS;
+            HxState sa, sb;
+            hx_init(&sa, FS, 2); hx_apply(&sa, &plr);
+            hx_init(&sb, FS, 2); hx_apply(&sb, &pms);
+            memcpy(ba, in_st, sizeof(float) * 2 * (size_t)total);
+            memcpy(bu, in_st, sizeof(float) * 2 * (size_t)total);
+            hx_process(&sa, ba, total);
+            hx_process(&sb, bu, total);
+            double mx = 0.0, ed = 0.0;
+            for (int i = 0; i < 2 * total; ++i) {
+                double d = fabs((double)ba[i] - (double)bu[i]);
+                if (d > mx) mx = d;
+                ed += d * d;
+            }
+            double rmsd = sqrt(ed / (2.0 * total));
+            CHECK(mx < 1e-6,
+                  "mid/side linear (MIX1 AX MIX 0): MS matches LR (max diff %.2e, "
+                  "rms diff %.2e)", mx, rmsd);
+        }
+
+        /* strong decomposition: MS on (A+B, A-B) must equal the LR engine
+         * fed (A, B) recombined a'+b' / a'-b' - the per-channel machinery
+         * (HPF, gate, oversampled shaper, DC blocker, allpass, mode blend)
+         * runs on M/S unchanged. Nonlinear setting so the paths can differ. */
+        HxPreset dec = base;
+        dec.mode = HX_MODE_MIX1;
+        dec.ax_mix = 7.0f;
+        dec.drive_db = 14.0f;
+        dec.bb = 0.0f;
+        {
+            HxPreset pms = dec, plr = dec;
+            pms.stereo = HX_STEREO_MS; plr.stereo = HX_STEREO_LR;
+            HxState sa, sb, sc;
+            hx_init(&sa, FS, 2); hx_apply(&sa, &plr);
+            hx_init(&sb, FS, 2); hx_apply(&sb, &pms);
+            hx_init(&sc, FS, 2); hx_apply(&sc, &plr);
+            memcpy(ba, in_ab, sizeof(float) * 2 * (size_t)total);
+            memcpy(bu, in_st, sizeof(float) * 2 * (size_t)total);
+            memcpy(bc, in_st, sizeof(float) * 2 * (size_t)total);
+            hx_process(&sa, ba, total); /* LR on (A, B) */
+            hx_process(&sb, bu, total); /* MS on (A+B, A-B) */
+            hx_process(&sc, bc, total); /* fresh LR on (A+B, A-B): discriminator */
+            double mx = 0.0, ed = 0.0, er = 0.0;
+            for (int i = 0; i < total; ++i) {
+                double rl = (double)ba[2 * i] + ba[2 * i + 1];
+                double rr = (double)ba[2 * i] - ba[2 * i + 1];
+                double d1 = fabs((double)bu[2 * i] - rl);
+                double d2 = fabs((double)bu[2 * i + 1] - rr);
+                double m = d1 > d2 ? d1 : d2;
+                if (m > mx) mx = m;
+                ed += d1 * d1 + d2 * d2;
+                er += rl * rl + rr * rr;
+            }
+            double rel_db = 10.0 * log10(ed / (er + 1e-30));
+            CHECK(mx < 1e-5,
+                  "mid/side decomposition (MIX1 ax 7, drive 14 dB): MS (A+B,A-B) = "
+                  "LR (A,B) recombined (max diff %.2e, rms diff %+.1f dB rel)",
+                  mx, rel_db);
+
+            /* nonlinear discriminator: the same engine in LR mode on the
+             * same stereo input lands far away - the shaper/gate are
+             * per-channel, so order (M/S vs L/R) matters once nonlinear. */
+            double edd = 0.0, err = 0.0;
+            for (int i = 0; i < 2 * total; ++i) {
+                double d = (double)bc[i] - (double)bu[i];
+                edd += d * d;
+                err += (double)bu[i] * (double)bu[i];
+            }
+            double rms_disc = sqrt(edd / (2.0 * total));
+            double rel_disc = 10.0 * log10(edd / (err + 1e-30));
+            CHECK(rms_disc > 0.005 && rel_disc < -10.0,
+                  "mid/side discriminator (same nonlinear setting): LR vs MS rms "
+                  "diff %.4f (%+.2f dB rel)", rms_disc, rel_disc);
+        }
+
+        /* the decomposition also holds with Big Bottom on: its sidechain
+         * runs on M/S too. Probe: 50 Hz A (in the bb band) + 4 kHz B. */
+        {
+            for (int i = 0; i < total; ++i) {
+                double a = 0.20 * sin(2.0 * M_PI * 50.0 * i / FS);
+                double b = 0.15 * sin(2.0 * M_PI * 4000.0 * i / FS);
+                in_st[2 * i] = (float)(a + b);
+                in_st[2 * i + 1] = (float)(a - b);
+                in_ab[2 * i] = (float)a;
+                in_ab[2 * i + 1] = (float)b;
+            }
+            HxPreset pms = dec, plr = dec;
+            pms.stereo = HX_STEREO_MS; plr.stereo = HX_STEREO_LR;
+            pms.bb = plr.bb = 7.5f; pms.bb_freq = plr.bb_freq = 110.0f;
+            HxState sa, sb;
+            hx_init(&sa, FS, 2); hx_apply(&sa, &plr);
+            hx_init(&sb, FS, 2); hx_apply(&sb, &pms);
+            memcpy(ba, in_ab, sizeof(float) * 2 * (size_t)total);
+            memcpy(bu, in_st, sizeof(float) * 2 * (size_t)total);
+            hx_process(&sa, ba, total);
+            hx_process(&sb, bu, total);
+            double mx = 0.0;
+            for (int i = 0; i < total; ++i) {
+                double rl = (double)ba[2 * i] + ba[2 * i + 1];
+                double rr = (double)ba[2 * i] - ba[2 * i + 1];
+                double d1 = fabs((double)bu[2 * i] - rl);
+                double d2 = fabs((double)bu[2 * i + 1] - rr);
+                double m = d1 > d2 ? d1 : d2;
+                if (m > mx) mx = m;
+            }
+            CHECK(mx < 1e-5,
+                  "mid/side decomposition with Big Bottom (bb 7.5 @ 110 Hz on M/S): "
+                  "max diff %.2e", mx);
+        }
+
+        /* mono and pure-side symmetry, exact: a zero M (or S) channel stays
+         * exactly zero through the zero-preserving MIX1 path, noise/hum off
+         * (BP's shaper has a zero-input offset, so it is not used here). */
+        {
+            HxPreset pms = dec;
+            pms.stereo = HX_STEREO_MS;
+            HxState st;
+            hx_init(&st, FS, 2); hx_apply(&st, &pms);
+            for (int i = 0; i < total; ++i) {
+                double v = 0.25 * sin(2.0 * M_PI * 1000.0 * i / FS);
+                ba[2 * i] = ba[2 * i + 1] = (float)v;
+            }
+            hx_process(&st, ba, total);
+            int neq = 0;
+            for (int i = 0; i < total; ++i) if (ba[2 * i] != ba[2 * i + 1]) ++neq;
+            CHECK(neq == 0,
+                  "mid/side mono input keeps L == R exactly (MIX1, %d differing)", neq);
+
+            hx_init(&st, FS, 2); hx_apply(&st, &pms);
+            for (int i = 0; i < total; ++i) {
+                double v = (float)(0.15 * sin(2.0 * M_PI * 4000.0 * i / FS));
+                ba[2 * i] = (float)v;
+                ba[2 * i + 1] = (float)-v;
+            }
+            hx_process(&st, ba, total);
+            neq = 0;
+            for (int i = 0; i < total; ++i) if (ba[2 * i] != -ba[2 * i + 1]) ++neq;
+            CHECK(neq == 0,
+                  "mid/side pure-side input keeps L == -R exactly (MIX1, %d differing)",
+                  neq);
+        }
+
+        /* hiss/hum stay in the L/R domain: on silence, toggling lr <-> ms
+         * must not change the per-channel noise/hum sequence at all. */
+        {
+            HxPreset plr = dec, pms = dec;
+            plr.stereo = HX_STEREO_LR; pms.stereo = HX_STEREO_MS;
+            plr.noise = pms.noise = 10.0f;
+            plr.mains_hz = pms.mains_hz = 50;
+            HxState sa, sb;
+            hx_init(&sa, FS, 2); hx_apply(&sa, &plr);
+            hx_init(&sb, FS, 2); hx_apply(&sb, &pms);
+            fill_silence(ba, total);
+            fill_silence(bu, total);
+            hx_process(&sa, ba, total);
+            hx_process(&sb, bu, total);
+            int diff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (ba[i] != bu[i]) ++diff;
+            CHECK(diff == 0,
+                  "mid/side hiss+hum on silence is bit-identical to LR (%d differing)",
+                  diff);
+        }
+
+        /* mono channel count: stereo mode is ignored (ch == 1) */
+        {
+            const int n = 4800;
+            float *ma = (float *)malloc(sizeof(float) * (size_t)n);
+            float *mb = (float *)malloc(sizeof(float) * (size_t)n);
+            for (int i = 0; i < n; ++i) {
+                float v = (float)(0.25 * sin(2.0 * M_PI * 1000.0 * i / FS));
+                ma[i] = mb[i] = v;
+            }
+            HxPreset plr = dec, pms = dec;
+            plr.stereo = HX_STEREO_LR; pms.stereo = HX_STEREO_MS;
+            HxState sa, sb;
+            hx_init(&sa, FS, 1); hx_apply(&sa, &plr);
+            hx_init(&sb, FS, 1); hx_apply(&sb, &pms);
+            hx_process(&sa, ma, n);
+            hx_process(&sb, mb, n);
+            int diff = 0;
+            for (int i = 0; i < n; ++i) if (ma[i] != mb[i]) ++diff;
+            CHECK(diff == 0,
+                  "mid/side ignored for mono (ch==1): lr == ms (%d differing)", diff);
+            free(ma); free(mb);
+        }
+
+        /* preset clamp + old-file default + unknown value + save/parse/print */
+        {
+            HxPreset c = dec;
+            c.stereo = 99; hx_preset_clamp(&c);
+            int hi = c.stereo;
+            c.stereo = -3; hx_preset_clamp(&c);
+            CHECK(hi == HX_STEREO_LR && c.stereo == HX_STEREO_LR,
+                  "mid/side preset clamp (99 -> %d, -3 -> %d, both lr)", hi, c.stereo);
+
+            HxPreset p = dec;
+            p.stereo = HX_STEREO_MS;
+            const char *path = "exc_harness_ms_rt.exc";
+            CHECK(hx_preset_save_file(path, &p) == 0, "mid/side preset saves");
+            HxPreset got;
+            char err[256] = "";
+            int rc = hx_preset_parse_file(path, &got, err, sizeof(err));
+            CHECK(rc == 0 && got.stereo == HX_STEREO_MS,
+                  "mid/side preset round-trip (stereo %d, %s)", got.stereo, err);
+            remove(path);
+
+            g_print_buf[0] = 0; g_print_len = 0;
+            hx_preset_print(&p, collect_line, NULL);
+            CHECK(strstr(g_print_buf, "stereo = ms\n") != NULL,
+                  "mid/side key prints (stereo = ms)");
+
+            /* a file without the key, and a file with an unknown value,
+             * both load as lr */
+            const char *pa = "exc_harness_ms_old.exc", *pb = "exc_harness_ms_bad.exc";
+            const char *head =
+                "mode = mix1\nmeter = out\ninput = 0.00\nax_mix = 7.00\n"
+                "output = 0.00\nnoise = 0.00\nmains = off\nhp = 800.0\n"
+                "drive = 14.00\nbias = 0.350\nthresh = -42.0\nphase = 1250.0\n"
+                "oversample = 4\n";
+            FILE *fa = fopen(pa, "w"), *fb = fopen(pb, "w");
+            CHECK(fa && fb, "mid/side old/bad preset files written");
+            if (fa && fb) {
+                fputs(head, fa);
+                fputs(head, fb);
+                fputs("stereo = bogus\n", fb);
+            }
+            if (fa) fclose(fa);
+            if (fb) fclose(fb);
+            HxPreset qa, qb;
+            err[0] = 0;
+            int ra = hx_preset_parse_file(pa, &qa, err, sizeof(err));
+            int rb = hx_preset_parse_file(pb, &qb, err, sizeof(err));
+            CHECK(ra == 0 && rb == 0 && qa.stereo == HX_STEREO_LR &&
+                  qb.stereo == HX_STEREO_LR,
+                  "mid/side old preset = lr and unknown value clamps to lr (%d/%d)",
+                  qa.stereo, qb.stereo);
+            remove(pa); remove(pb);
+        }
+        free(in_st); free(in_ab); free(ba); free(bu); free(bc);
     }
 
     printf("\n%d checks, %d failures\n", checks, failures);

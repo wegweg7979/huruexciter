@@ -53,6 +53,22 @@ int hx_meter_from_name(const char *name)
     return -1;
 }
 
+const char *hx_stereo_name(int stereo)
+{
+    switch (stereo) {
+    case HX_STEREO_MS: return "ms";
+    default:           return "lr";
+    }
+}
+
+int hx_stereo_from_name(const char *name)
+{
+    if (!name) return -1;
+    if (!strcmp(name, "lr")) return HX_STEREO_LR;
+    if (!strcmp(name, "ms")) return HX_STEREO_MS;
+    return -1;
+}
+
 void hx_preset_default(HxPreset *p)
 {
     memset(p, 0, sizeof(*p));
@@ -69,6 +85,7 @@ void hx_preset_default(HxPreset *p)
     p->thresh_db = -42.0f;
     p->phase_hz = 1250.0f;
     p->oversample = 4;
+    p->stereo = HX_STEREO_LR;
     p->bb = 0.0f;
     p->bb_freq = 110.0f;
 }
@@ -90,6 +107,8 @@ void hx_preset_clamp(HxPreset *p)
     p->phase_hz = clampf(p->phase_hz, 400.0f, 4000.0f);
     if (p->oversample != 1 && p->oversample != 2 && p->oversample != 4)
         p->oversample = 4;
+    if (p->stereo != HX_STEREO_LR && p->stereo != HX_STEREO_MS)
+        p->stereo = HX_STEREO_LR;
     p->bb = clampf(p->bb, 0.0f, 10.0f);
     p->bb_freq = clampf(p->bb_freq, 50.0f, 190.0f);
 }
@@ -172,6 +191,10 @@ int hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn)
             p->phase_hz = (float)atof(val);
         } else if (!strcmp(key, "oversample")) {
             p->oversample = atoi(val);
+        } else if (!strcmp(key, "stereo")) {
+            /* like oversample, an unknown value clamps to lr */
+            int st = hx_stereo_from_name(val);
+            p->stereo = (st == HX_STEREO_MS) ? HX_STEREO_MS : HX_STEREO_LR;
         } else if (!strcmp(key, "bb")) {
             p->bb = (float)atof(val);
         } else if (!strcmp(key, "bb_freq")) {
@@ -228,6 +251,7 @@ int hx_preset_save_file(const char *path, const HxPreset *p)
     fprintf(f, "thresh = %.1f\n", (double)p->thresh_db);
     fprintf(f, "phase = %.1f\n", (double)p->phase_hz);
     fprintf(f, "oversample = %d\n", p->oversample);
+    fprintf(f, "stereo = %s\n", hx_stereo_name(p->stereo));
     fprintf(f, "bb = %.2f\n", (double)p->bb);
     fprintf(f, "bb_freq = %.1f\n", (double)p->bb_freq);
     return fclose(f) == 0 ? 0 : -1;
@@ -262,6 +286,8 @@ void hx_preset_print(const HxPreset *p, void (*out)(const char *line, void *ud),
     snprintf(line, sizeof(line), "phase = %.1f", (double)p->phase_hz);
     out(line, ud);
     snprintf(line, sizeof(line), "oversample = %d", p->oversample);
+    out(line, ud);
+    snprintf(line, sizeof(line), "stereo = %s", hx_stereo_name(p->stereo));
     out(line, ud);
     snprintf(line, sizeof(line), "bb = %.2f", (double)p->bb);
     out(line, ud);

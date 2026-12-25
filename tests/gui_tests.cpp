@@ -109,6 +109,14 @@ void GuiTests::defaultsAndClamping()
     QCOMPARE(exc.mainsHz(), 50);
     exc.setMainsHz(60);
     QCOMPARE(exc.mainsHz(), 60);
+
+    /* stereo is preset/CLI tuning (no face control): the model keeps it,
+     * and the clamp sends anything but ms back to lr */
+    QCOMPARE(exc.rawPreset().stereo, (int)HX_STEREO_LR);
+    HxPreset badStereo = factoryPreset();
+    badStereo.stereo = 99;
+    exc.setRawPreset(badStereo);
+    QCOMPARE(exc.rawPreset().stereo, (int)HX_STEREO_LR);
 }
 
 void GuiTests::undoRedo()
@@ -164,6 +172,7 @@ void GuiTests::presetRoundTrip()
     p.thresh_db = -38.0f;
     p.phase_hz = 1100.0f;
     p.oversample = 2;
+    p.stereo = HX_STEREO_MS;
     p.bb = 6.5f;
     p.bb_freq = 140.0f;
     p.meter = HX_METER_AX;
@@ -178,6 +187,7 @@ void GuiTests::presetRoundTrip()
     QCOMPARE(got.meter, (int)HX_METER_AX);
     QCOMPARE(got.mains_hz, 50);
     QCOMPARE(got.oversample, 2);
+    QCOMPARE(got.stereo, (int)HX_STEREO_MS);
     QVERIFY(qAbs(got.input_db + 2.0f) < 1e-3);
     QVERIFY(qAbs(got.ax_mix - 6.25f) < 1e-3);
     QVERIFY(qAbs(got.output_db + 4.5f) < 1e-3);
@@ -199,6 +209,7 @@ void GuiTests::sharedRoundTrip()
     p.ax_mix = 4.0f;
     p.noise = 3.0f;
     p.mains_hz = 60;
+    p.stereo = HX_STEREO_MS;
     exc.setRawPreset(p);
     exc.setAxMix(5.5);
     HxShared *sh = exc.shared();
@@ -207,6 +218,7 @@ void GuiTests::sharedRoundTrip()
     QVERIFY(hx_shared_read_params(sh, &got));
     QCOMPARE(got.mode, (int)HX_MODE_AX);
     QCOMPARE(got.mains_hz, 60);
+    QCOMPARE(got.stereo, (int)HX_STEREO_MS);
     QVERIFY(qAbs(got.ax_mix - 5.5f) < 1e-3);
     QVERIFY(qAbs(got.noise - 3.0f) < 1e-3);
 }

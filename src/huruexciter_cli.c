@@ -38,6 +38,7 @@ static void usage(FILE *out)
         "  --thresh DB         harmonic gate threshold (-60..0 dBFS)\n"
         "  --phase HZ          MIX2 allpass centre (400..4000, default 1250)\n"
         "  --oversample N      harmonic creator oversampling: 1, 2 or 4\n"
+        "  --stereo NAME       stereo processing: lr | ms (mid/side, default lr)\n"
         "  --bb N              Big Bottom amount (0 = off .. 10, default 0)\n"
         "  --bb-freq HZ        Big Bottom low-pass tune (50..190, default 110)\n"
         "  --rate HZ           sample rate for --raw / decode (1000..768000, default 48000)\n"
@@ -380,6 +381,10 @@ int main(int argc, char *argv[])
             p.phase_hz = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--oversample") && i + 1 < argc) {
             p.oversample = atoi(argv[++i]);
+        } else if (!strcmp(argv[i], "--stereo") && i + 1 < argc) {
+            int st = hx_stereo_from_name(argv[++i]);
+            if (st < 0) { fprintf(stderr, "huruexciter: unknown stereo (lr|ms)\n"); return 2; }
+            p.stereo = st;
         } else if (!strcmp(argv[i], "--bb") && i + 1 < argc) {
             p.bb = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--bb-freq") && i + 1 < argc) {

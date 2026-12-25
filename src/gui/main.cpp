@@ -93,7 +93,7 @@ bool presetMatches(const HxPreset &a, const HxPreset &b)
 {
     const auto close = [](float x, float y) { return std::fabs((double)x - (double)y) <= 1e-3; };
     return a.mode == b.mode && a.meter == b.meter && a.mains_hz == b.mains_hz &&
-           a.oversample == b.oversample &&
+           a.oversample == b.oversample && a.stereo == b.stereo &&
            close(a.input_db, b.input_db) && close(a.ax_mix, b.ax_mix) &&
            close(a.output_db, b.output_db) && close(a.noise, b.noise) &&
            close(a.hp_hz, b.hp_hz) && close(a.drive_db, b.drive_db) &&

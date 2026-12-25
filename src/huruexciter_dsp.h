@@ -19,6 +19,14 @@
  * sidechain tapped from the delay-aligned dry signal (after the input
  * gain): tuneable low-pass -> resonant sustain / allpass phase shaper ->
  * compressor, mixed back after the mode blend. bb = 0 bypasses it.
+ *
+ * Stereo mode (`stereo`, preset/CLI tuning, not on the hardware face):
+ * LR (default) runs the path above per L/R channel. MS transforms each
+ * frame to M = (L+R)/2, S = (L-R)/2, runs the whole exciter path
+ * (including Big Bottom) on M as channel 0 and S as channel 1, and
+ * reconstructs L = M' + S', R = M' - S'. The modeled hiss/hum stay in
+ * the L/R domain (same per-channel generators as LR), so toggling the
+ * mode never changes the noise model. Mono ignores the setting.
  */
 #ifndef HURUEXCITER_DSP_H
 #define HURUEXCITER_DSP_H
@@ -47,6 +55,14 @@ typedef enum {
     HX_METER_COUNT
 } HxMeter;
 
+typedef enum {
+    HX_STEREO_LR = 0, /* per-channel L/R processing (default) */
+    HX_STEREO_MS,     /* mid/side: the exciter path runs on M=(L+R)/2 and
+                       * S=(L-R)/2, reconstructed at the end; the analog
+                       * hiss/hum stay in the L/R domain */
+    HX_STEREO_COUNT
+} HxStereo;
+
 typedef struct {
     int mode;            /* HxMode */
     float input_db;      /* -18..+18 input gain */
@@ -63,6 +79,7 @@ typedef struct {
     float thresh_db;     /* harmonic gate threshold (-60..0 dBFS) */
     float phase_hz;      /* MIX2 allpass centre (400..4000 Hz) */
     int oversample;      /* harmonic-creator oversampling: 1, 2 or 4 */
+    int stereo;          /* HxStereo: LR (0, default) or MS (1) */
     float bb;            /* Big Bottom amount (0..10, 0 = off) */
     float bb_freq;       /* Big Bottom low-pass tune (50..190 Hz) */
 } HxPreset;
@@ -149,6 +166,8 @@ const char *hx_mode_name(int mode);
 int  hx_mode_from_name(const char *name);
 const char *hx_meter_name(int meter);
 int  hx_meter_from_name(const char *name);
+const char *hx_stereo_name(int stereo);
+int  hx_stereo_from_name(const char *name);
 /* Parse a key = value preset file. Returns 0, or -1 with err filled. */
 int  hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn);
 /* Look up ./presets/NAME.exc then $XDG_CONFIG_HOME/huruexciter/presets/NAME.exc */
