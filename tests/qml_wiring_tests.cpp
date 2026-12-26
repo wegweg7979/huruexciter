@@ -337,7 +337,16 @@ void QmlWiringTests::demoMetersFollowSelection()
     HxPreset p = factoryPreset();
     p.meter = HX_METER_IN;
     exc.setRawPreset(p);
+    // demoSeed() loads presets/vintage.exc through hx_preset_path(), whose
+    // first lookup is the cwd-relative "presets/<name>.exc": pin the cwd to
+    // the source tree so the test does not depend on where it was launched
+    // from (ctest runs it in build/, a bare run from the repo root found
+    // vintage and flipped the meter to OUT).
+    QDir::setCurrent(QStringLiteral(HURUEXCITER_SOURCE_DIR));
     exc.demoSeed();
+    // re-assert the selection the test drives: demoSeed may have replaced
+    // the preset with the vintage file's (meter = out)
+    exc.setRawPreset(p);
 
     Theme theme(QStringLiteral("/nonexistent"));
     QQmlApplicationEngine engine;

@@ -394,7 +394,14 @@ int main(int argc, char *argv[])
         } else if (!strcmp(argv[i], "--phase") && i + 1 < argc) {
             p.phase_hz = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--oversample") && i + 1 < argc) {
-            p.oversample = atoi(argv[++i]);
+            const char *ov = argv[++i];
+            char *oend = NULL;
+            long ov_n = strtol(ov, &oend, 10);
+            if (!oend || *oend != '\0' || (ov_n != 1 && ov_n != 2 && ov_n != 4)) {
+                fprintf(stderr, "huruexciter: invalid --oversample '%s' (1, 2 or 4)\n", ov);
+                return 2;
+            }
+            p.oversample = (int)ov_n;
         } else if (!strcmp(argv[i], "--stereo") && i + 1 < argc) {
             int st = hx_stereo_from_name(argv[++i]);
             if (st < 0) { fprintf(stderr, "huruexciter: unknown stereo (lr|ms)\n"); return 2; }

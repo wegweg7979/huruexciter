@@ -69,6 +69,12 @@ for bad in 0 4 9 x 2x ""; do
     fi
 done
 echo "ok  invalid --bands values are rejected (exit 2), not silently clamped to 1"
+for bad in 3 8 x 2x ""; do
+    if ./huruexciter --print-config --oversample "$bad" >/dev/null 2>&1; then
+        echo "FAIL: --oversample '$bad' was accepted"; exit 1
+    fi
+done
+echo "ok  invalid --oversample values are rejected (exit 2), not silently clamped to 4"
 
 echo "== CLI raw: AX preset adds harmonics to a 4 kHz tone, 4x reduces fold-back vs 1x"
 python3 - "$tmp" <<'PY'
