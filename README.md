@@ -1,5 +1,7 @@
 # huruexciter — Aphex-style aural exciter
 
+![huruexciter window](docs/screenshot.png)
+
 An exciter in the spirit of the Wikipedia *Exciter (effect)* / Aphex Aural
 Exciter: a high-passed exciter path generates low-order odd and even
 harmonics above a threshold, adds the high-pass filter's phase shift and is
