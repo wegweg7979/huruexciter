@@ -404,7 +404,14 @@ int main(int argc, char *argv[])
         } else if (!strcmp(argv[i], "--bb-freq") && i + 1 < argc) {
             p.bb_freq = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--bands") && i + 1 < argc) {
-            p.bands = atoi(argv[++i]);
+            const char *bv = argv[++i];
+            char *bend = NULL;
+            long bv_n = strtol(bv, &bend, 10);
+            if (!bend || *bend != '\0' || bv_n < 1 || bv_n > 3) {
+                fprintf(stderr, "huruexciter: invalid --bands '%s' (1, 2 or 3)\n", bv);
+                return 2;
+            }
+            p.bands = (int)bv_n;
         } else if (!strcmp(argv[i], "--split") && i + 1 < argc) {
             p.split_hz = (float)atof(argv[++i]);
         } else if ((!strcmp(argv[i], "--split2") || !strcmp(argv[i], "--split-hi")) && i + 1 < argc) {

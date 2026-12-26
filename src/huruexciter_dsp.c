@@ -468,23 +468,32 @@ static void reset_os_state(HxState *s)
     }
 }
 
-/* A bands switch (1 <-> 2 <-> 3) starts the per-band chains fresh: their
+/* A bands switch (1 <-> 2 <-> 3) starts every per-band chain fresh: their
  * delay lines hold samples of the other topology (or of a long-past stint
- * in multi-band mode), and the crossover sections re-settle in
+ * in the other mode), and the crossover sections re-settle in
  * milliseconds. Per-band slot meanings differ by topology (slot 1 is the
  * high band for bands = 2 and the mid band for bands = 3), so any bands
- * change resets every slot. */
+ * change resets every slot. The single-band chain (gate_env, up/dn,
+ * h_dl) is frozen, not advanced, while bands >= 2 runs, so switching back
+ * to bands = 1 must reset it too: otherwise the first samples replay the
+ * audio it held when the multi-band stint began (a burst of stale sound
+ * out of silence) and the gate opens on its old envelope. */
 static void reset_split_state(HxState *s)
 {
     for (int c = 0; c < HX_MAX_CH; ++c) {
-        memset(s->c[c].up2, 0, sizeof(s->c[c].up2));
-        memset(s->c[c].dn2, 0, sizeof(s->c[c].dn2));
-        memset(s->c[c].h_dl2, 0, sizeof(s->c[c].h_dl2));
-        memset(s->c[c].gate_env2, 0, sizeof(s->c[c].gate_env2));
-        memset(s->c[c].xo_lp, 0, sizeof(s->c[c].xo_lp));
-        memset(s->c[c].xo_hp, 0, sizeof(s->c[c].xo_hp));
-        memset(s->c[c].xo_lp2, 0, sizeof(s->c[c].xo_lp2));
-        memset(s->c[c].xo_hp2, 0, sizeof(s->c[c].xo_hp2));
+        HxCh *cs = &s->c[c];
+        cs->gate_env = 0.0;
+        memset(cs->up, 0, sizeof(cs->up));
+        memset(cs->dn, 0, sizeof(cs->dn));
+        memset(&cs->h_dl, 0, sizeof(cs->h_dl));
+        memset(cs->up2, 0, sizeof(cs->up2));
+        memset(cs->dn2, 0, sizeof(cs->dn2));
+        memset(cs->h_dl2, 0, sizeof(cs->h_dl2));
+        memset(cs->gate_env2, 0, sizeof(cs->gate_env2));
+        memset(cs->xo_lp, 0, sizeof(cs->xo_lp));
+        memset(cs->xo_hp, 0, sizeof(cs->xo_hp));
+        memset(cs->xo_lp2, 0, sizeof(cs->xo_lp2));
+        memset(cs->xo_hp2, 0, sizeof(cs->xo_hp2));
     }
 }
 

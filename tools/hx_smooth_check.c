@@ -400,6 +400,61 @@ int main(void)
         free(buf);
     }
 
+    /* a live bands 2 -> 1 switch must not replay stale single-band history:
+     * the single-band chain (gate envelope, oversampler, band delay line)
+     * is frozen while bands >= 2 runs, so the switch back must reset it.
+     * Fill it with loud audio in bands = 1, spend a second in bands = 2 on
+     * silence (the output is silent), then switch back to bands = 1 on
+     * silence: before the reset the delay line replayed the old loud
+     * samples as a burst (peak ~0.19) and the gate opened on its old
+     * envelope; the tail must now stay silent. */
+    {
+        HxPreset c = p;
+        c.mode = HX_MODE_MIX1;
+        c.ax_mix = 10.0f;
+        c.bands = 1;
+        c.drive_db = 18.0f;
+        c.output_db = 0.0f;
+        c.noise = 0.0f;
+        HxState st;
+        hx_init(&st, FS, 2);
+        hx_apply(&st, &c);
+        hx_apply_rt(&st, &c);
+        const size_t nf = (size_t)64 * 2;
+        float *buf = (float *)malloc(sizeof(float) * nf);
+        double ph = 0.0;
+        for (int blk = 0; blk < 750; ++blk) { /* 1 s loud 1 kHz, bands = 1 */
+            for (int n = 0; n < 64; ++n) {
+                float s = 0.5f * (float)sin(ph);
+                ph += 2.0 * M_PI * 1000.0 / FS;
+                buf[2 * n] = buf[2 * n + 1] = s;
+            }
+            hx_process(&st, buf, 64);
+        }
+        HxPreset t = c;
+        t.bands = 2;
+        hx_apply_rt(&st, &t);
+        for (int blk = 0; blk < 750; ++blk) { /* 1 s silence in bands = 2 */
+            memset(buf, 0, sizeof(float) * nf);
+            hx_process(&st, buf, 64);
+        }
+        t.bands = 1;
+        hx_apply_rt(&st, &t);
+        float peak = 0.0f;
+        for (int blk = 0; blk < 64; ++blk) {
+            memset(buf, 0, sizeof(float) * nf);
+            hx_process(&st, buf, 64);
+            for (size_t i = 0; i < nf; ++i) {
+                float a = fabsf(buf[i]);
+                if (a > peak) peak = a;
+            }
+        }
+        CHECK(peak < 1e-4f,
+              "live bands 2 -> 1 does not replay stale single-band history "
+              "(silence tail peak %.6f)", (double)peak);
+        free(buf);
+    }
+
     /* live per-band override changes (hi_drive, lo_thresh) follow
      * drive_db/thresh_db in control_update: topology tunings, so they
      * apply instantly on the next control block (not the ~10 ms blend),

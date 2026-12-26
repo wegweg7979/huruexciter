@@ -62,6 +62,13 @@ grep -q '^bands = 3$' "$tmp/ov3.txt" \
 ./huruexciter --print-config --bands 3 --split-hi 7000 | grep -q '^split2 = 7000.0$' \
     && echo "ok  three-band CLI overrides appear in print-config (--split-hi alias)" \
     || { echo "FAIL: --split-hi alias missing from print-config"; exit 1; }
+# an out-of-range --bands is an error, not a silent fallback to single-band
+for bad in 0 4 9 x 2x ""; do
+    if ./huruexciter --print-config --bands "$bad" >/dev/null 2>&1; then
+        echo "FAIL: --bands '$bad' was accepted"; exit 1
+    fi
+done
+echo "ok  invalid --bands values are rejected (exit 2), not silently clamped to 1"
 
 echo "== CLI raw: AX preset adds harmonics to a 4 kHz tone, 4x reduces fold-back vs 1x"
 python3 - "$tmp" <<'PY'
