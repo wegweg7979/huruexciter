@@ -189,7 +189,8 @@ own complete chain on its own signal: its own peak envelope/gate (same
 0.8 ms / 120 ms constants and `thresh_db`, on that band's signal), its own
 oversampled harmonic creator (its own halfband state and delay lines, one
 per channel per band) and its own linear-band delay alignment, all sharing
-`drive_db`, `bias`, `oversample` and the rest of the tuning. Per band the
+`bias`, `oversample` and the rest of the tuning — and the shared
+`drive_db` / `thresh_db` unless the per-band overrides below are set. Per band the
 wet formula is the familiar `wet_b = h_b_d + g_b·(f_b − h_b_d)`. The DC
 blocker runs once, on the summed wet, before the MIX2 allpass / AX / MIX1
 use; `ax_sig` metering follows the mode's wet contribution as today, and
@@ -231,6 +232,53 @@ settings (drive 36 dB requested — clamped to the 30 dB maximum — in/out
 +18 dB, `stereo = ms`, all modes) the output stays finite, peak 12.9.
 The shared-state schema bumped HXE3 → HXE4 (schema 4) for the new fields;
 an old shared file is backed up and reset to defaults.
+
+#### Per-band tuning (`lo_drive` / `hi_drive` / `lo_thresh` / `hi_thresh`)
+
+Also preset/CLI model tuning (not on the hardware face), `bands = 2` only:
+each sub-band's harmonic-creator drive and gate threshold can be overridden
+independently — `lo_drive` / `hi_drive` (0..30 dB, like `drive`) and
+`lo_thresh` / `hi_thresh` (−60..0 dBFS, like `thresh`). CLI:
+`--lo-drive DB|inherit`, `--hi-drive DB|inherit`, `--lo-thresh DB|inherit`,
+`--hi-thresh DB|inherit`. Every override defaults to **inherit**: the shared
+`drive` / `thresh_db`, stored as a sentinel and written back as `inherit` in
+preset text and `--print-config` (an old preset without the keys loads
+inherit; a number equal to the shared value renders bit-identically to
+inherit). Out-of-range numbers clamp to the same bounds as `drive`/`thresh`;
+the sentinel always reads back as `inherit`. With `bands = 2` the low band
+uses (`lo_drive`, `lo_thresh`) when set and the high band (`hi_drive`,
+`hi_thresh`) when set, each falling back to (`drive`, `thresh`) independently.
+Everything else stays shared exactly as above: `bias`, `hp_hz`, `ax_mix` /
+`hi_mix`, oversampling, phase, modes, Big Bottom, stereo, linear-phase and
+noise/hum; with `bands = 1` the overrides are unused and the single band
+keeps using `drive`/`thresh` exactly as before. A live override change
+follows `drive_db`/`thresh_db` in the control update — those are topology
+tunings there, not part of the ~10 ms blend — so it applies instantly on the
+next block, like `hi_mix`.
+
+Measured (same probe and baseline as the two-band figures above: MIX1,
+`ax_mix = hi_mix = 10`, split 2500 Hz, shared drive 18 dB, shared thresh
+−42 dBFS, settled second half; all deltas vs all-inherit): drive
+`lo_drive = 30` / `hi_drive = 0` gives A3 **+6.3 dB**, B8 **−24.5 dB** and
+B12 **−32.5 dB**; swapped (`lo_drive = 0` / `hi_drive = 30`) A3 **−19.0 dB**,
+B8 −4.9 dB (the normalised tanh saturates at this level) and B12 **+12.2 dB**.
+Threshold `lo_thresh = −45` / `hi_thresh = −6` dBFS leaves only the low band
+exciting (A3 −0.71 dB, B8 −40.7 dB, B12 −46.6 dB); swapped
+(`lo_thresh = −6` / `hi_thresh = −45`) only the high band excites
+(B8 −0.08 dB, A3 −22.0 dB, A2 −63.0 dB). Inherit semantics are exact:
+`lo_drive = hi_drive = 18` dB with both thresholds at −42 dBFS renders
+bit-identically to inherit (0 differing samples), `lo_drive = hi_drive = D`
+renders bit-identically to a preset using `drive = D`, and extreme
+overrides with `bands = 1` are ignored bit-for-bit. A live
+`hi_drive` inherit(12 dB) → 24 dB change applies instantly, stays finite
+and settles with the 12 kHz line +20.2 dB up; a live `lo_thresh`
+inherit(−42 dBFS) → −6 dBFS applies instantly and settles 3 kHz −17.4 dB
+down; returning both to inherit resettles at +0.00 dB vs the inherit
+warm-up. `bands = 2` with all four keys absent renders bit-identically to
+the build without per-band tuning (verified by sha256 on the raw render,
+as are the default `vocal`/`bass`/`air` renders). The shared-state schema
+bumped HXE5 → HXE6 (schema 6) for the new fields; an old shared file is
+backed up and reset to defaults.
 
 ### Linear-phase high-pass (`linear_phase = on`)
 
@@ -327,6 +375,8 @@ optional preset keys are available (also saved and parsed):
 | `bands` | 1, 2 | 1 | exciter sub-bands: 1 = single-band, 2 = split at `split` |
 | `split` | 500..10000 Hz | 2500 | LR4 crossover between the sub-bands (`bands = 2` only; `split_hz` alias accepted) |
 | `hi_mix` | 0..10 | 5 | high-band harmonic amount (`bands = 2` only; the low band uses `ax_mix`) |
+| `lo_drive` / `hi_drive` | 0..30 dB or `inherit` | `inherit` | per-band harmonic-creator drive override (`bands = 2` only; inherit = `drive`) |
+| `lo_thresh` / `hi_thresh` | −60..0 dBFS or `inherit` | `inherit` | per-band gate threshold override (`bands = 2` only; inherit = `thresh`) |
 | `linear_phase` | `on`, `off` | `off` | zero-phase FIR exciter HPF instead of the minimum-phase biquad (adds 512 frames of latency; see above) |
 
 ### Analog panel
@@ -461,6 +511,10 @@ bb_freq = 110.0
 bands = 1
 split = 2500.0
 hi_mix = 5.00
+lo_drive = inherit
+hi_drive = inherit
+lo_thresh = inherit
+hi_thresh = inherit
 linear_phase = off
 ```
 
@@ -473,13 +527,14 @@ CLI overrides start from the selected preset: `--mode`, `--meter`,
 `--input-db`, `--ax-mix`, `--output-db`, `--noise`, `--mains off|50|60`,
 `--hp`, `--drive`, `--bias`, `--thresh`, `--phase`, `--oversample`,
 `--stereo`, `--bb`, `--bb-freq`, `--bands`, `--split`, `--hi-mix`,
+`--lo-drive`, `--hi-drive`, `--lo-thresh`, `--hi-thresh` (`DB|inherit`),
 `--linear-phase`.
 
 ## Verification
 
 `bin/exc-check` (C side, all passing) covers:
 
-- `tools/exc_harness`: 117 numeric checks — AX high-pass −36.3 dB at 100 Hz /
+- `tools/exc_harness`: 132 numeric checks — AX high-pass −36.3 dB at 100 Hz /
   unity at 4 k and 12 k; AX ignores AX MIX (0 vs 10 bit-identical); MIX1
   low-end flat/HF boost and AX MIX 0 = dry; MIX2 dip at phase_hz, recovery
   above it and dip depth growing with mix; BP subtle THD; even+odd harmonics
@@ -509,7 +564,18 @@ CLI overrides start from the selected preset: `--mode`, `--meter`,
   linear LR4-allpass magnitudes matching single-band, extreme bands=2 in
   MS/all modes finite (peak 12.9), chunk-size invariance (512/7-frame
   chunks bit-identical), and bands/split/hi_mix clamp + save/parse/print
-  round-trip + `split_hz` alias + old-file-exactly-bands=1; linear-phase at
+  round-trip + `split_hz` alias + old-file-exactly-bands=1; per-band tuning
+  on the same probe (shared drive 18 dB / thresh −42 dBFS): drive
+  lo=30/hi=0 (A3 +6.3 dB, B8 −24.5 dB, B12 −32.5 dB vs inherit) and the swap
+  lo=0/hi=30 (A3 −19.0 dB, B12 +12.2 dB, B8 −4.9 dB), threshold lo=−45/hi=−6
+  dBFS (A3 −0.71 dB, B8 −40.7 dB, B12 −46.6 dB) and the swap lo=−6/hi=−45
+  (B8 −0.08 dB, A3 −22.0 dB, A2 −63.0 dB), inherit == numbers equal to
+  drive/thresh and lo=hi=24 == drive=24 bit-identical, bands=1 ignoring the
+  overrides bit-identically, extreme per-band values with stereo=ms +
+  linear_phase in all modes finite (peak 14.4), chunk invariance, and
+  lo/hi drive+thresh clamp (99/−5 and 10/−90) with the sentinel
+  preserved/default + save/parse/print round-trip (numbers and `inherit`)
+  + old-file-loads-inherit rendering exactly as inherit; linear-phase at
   hp 200/1000/6000 Hz on the AX gate-shut probe: coefficient-DTFT magnitude
   vs |HP2| max 0.570/0.568/0.577 dB over 20 Hz..18 kHz with the −3.01 dB
   corner at fc, engine tone probes at 0.1..4×fc to 0.570/0.023/0.001 dB,
@@ -531,20 +597,30 @@ CLI overrides start from the selected preset: `--mode`, `--meter`,
   and settles back to the warm-up level (−15.24 dBFS); live bands 1 → 2,
   `hi_mix` 10 → 0 and split 2500 → 3500 Hz all apply instantly (topology),
   stay finite, the hi_mix change settles with 8 kHz −40.7 dB down, and
-  bands 2 → 1 resettles (+0.00 dB at 8 kHz vs the bands=1 warm-up); a live
-  linear_phase off → on switch applies instantly, grows the dry delay by
+  bands 2 → 1 resettles (+0.00 dB at 8 kHz vs the bands=1 warm-up); live
+  per-band `hi_drive` inherit(12 dB) → 24 dB and `lo_thresh`
+  inherit(−42 dBFS) → −6 dBFS apply instantly (topology, like
+  `drive`/`thresh`), stay finite and settle (12 kHz +20.2 dB, 3 kHz
+  −17.4 dB), and returning both to inherit resettles at +0.00 dB at
+  12 kHz; a live linear_phase off → on switch applies instantly, grows
+  the dry delay by
   exactly 512, stays finite with a 0.199 max sample jump (vs 0.101 steady —
   the phase-step transient) and settles, and on → off resettles exactly at
   the warm-up level (−17.08 dBFS).
 - CLI checks: all presets parse; every override (incl. `--stereo`,
-  `--bb`/`--bb-freq`, `--bands`/`--split`/`--hi-mix`, `--linear-phase`) appears in
+  `--bb`/`--bb-freq`, `--bands`/`--split`/`--hi-mix`,
+  `--lo-drive`/`--hi-drive`/`--lo-thresh`/`--hi-thresh` incl. `inherit`,
+  `--linear-phase`) appears in
   `--print-config`; raw render of the `aux`
   preset adds H2/H3 harmonics to a 4 kHz tone; raw Big Bottom render
   boosts 50 Hz and leaves 1 kHz; raw mid/side render commutes in the
   linear setting, differs nonlinearly (rms diff 0.0247), and leaves the
   silence hiss+hum bit-identical; raw two-band render separates the probe
   bands (`hi_mix = 0` puts B8 −40.7 dB down, `ax_mix = 0` puts A3 −22.0 dB
-  down); raw linear-phase render at fc (AX 1 kHz, hp 1000: −3.01 dB target
+  down); raw per-band render separates by drive (lo=30/hi=0: A3 +6.3 dB,
+  B8 −24.5 dB vs inherit) and by threshold (lo=−45/hi=−6: B8 −40.7 dB;
+  swapped A3 −22.0 dB), with numbers equal to drive/thresh bit-identical
+  to inherit; raw linear-phase render at fc (AX 1 kHz, hp 1000: −3.01 dB target
   matched, corrected phase ~0, differs from off); ffmpeg wav→wav round-trip; emit-conf
   monitor/mic/system/label shapes.
 - `tools/hx_host_check`: 21 checks — LADSPA descriptor id 25001,
@@ -554,8 +630,9 @@ CLI overrides start from the selected preset: `--mode`, `--meter`,
   published; deactivate clears running.
 - `tools/shared_lifecycle_check`: 36 checks — create/default, reopen,
   short-file extension, corrupt backup/reset, `create=0` untouched/missing,
-  and an old HXE4/schema-4 file backed up and reset to the HXE5 defaults
-  (including bands=1/split 2500/hi_mix 5/linear_phase off).
+  and an old HXE5/schema-5 file backed up and reset to the HXE6 defaults
+  (including bands=1/split 2500/hi_mix 5/linear_phase off and the four
+  per-band overrides at inherit).
 - `bin/chain-check`: private PipeWire host accepts the emitted config, maps
   Bypass as control 0 and audio ports 0/1 in, 2/3 out.
 - `bin/ctl-check`: full `huruexciter-ctl` dry-run suite (on/off/use/unuse,
@@ -563,9 +640,11 @@ CLI overrides start from the selected preset: `--mode`, `--meter`,
   monitor→native tap, source-mode mute, recorded-while-off, racked locks).
 
 `bin/gui-test` passes both Qt suites: model tests (defaults/clamping incl.
-bands/split/hi_mix/linear_phase, undo/redo grouping, preset round-trip incl. tuning
-fields, bb/bb_freq, stereo, bands/split/hi_mix and linear_phase, shared round-trip incl.
-stereo, the two-band fields and linear_phase,
+bands/split/hi_mix/linear_phase and the per-band drive/thresh overrides,
+undo/redo grouping, preset round-trip incl. tuning
+fields, bb/bb_freq, stereo, bands/split/hi_mix, linear_phase and the
+per-band overrides incl. inherit, shared round-trip incl.
+stereo, the two-band fields, linear_phase and the per-band overrides,
 live engine with test noise and a WAV, chain/device dry-run, racked routing)
 and QML wiring tests (hardware face objects, clicking MODE/METER/MAINS,
 AX MIX dim in BP/AX, knob drag → shared file + single undo, demo VU meters
@@ -574,9 +653,10 @@ pickers lock). It also writes `build/smoke.png`.
 
 ## Notes / not doing yet
 
-- No external sidechain, more than two bands (or per-band tuning beyond
-  the `hi_mix` amount), or analog component modeling beyond hiss/hum. The
-  two-band split and the linear-phase HPF themselves are in (see above);
+- No external sidechain, more than two bands, or analog component
+  modeling beyond hiss/hum. The two-band split, per-band tuning
+  (per-sub-band drive/threshold overrides) and the linear-phase HPF
+  themselves are in (see above);
   what remains for linear phase is only the fixed 1025-tap design (no
   per-band linear-phase crossover).
 - Plugin latency is the harmonic-creator oversampler's 0/47/54.5 frames
@@ -587,9 +667,10 @@ pickers lock). It also writes `build/smoke.png`.
   request is a graph-quantum setting, not plugin PDC.
 - Preset keys not on the face (`hp`, `drive`, `bias`, `thresh`, `phase`,
   `oversample`, `stereo`, `bb_freq`, `bands`, `split`, `hi_mix`,
-  `linear_phase`) apply
-  instantly when changed (`bb` blends like AX MIX; `hi_mix` is a topology
-  change and applies instantly too); only the five face controls (plus
+  `lo_drive`, `hi_drive`, `lo_thresh`, `hi_thresh`, `linear_phase`) apply
+  instantly when changed (`bb` blends like AX MIX; `hi_mix` and the
+  per-band drive/threshold overrides are topology tunings and apply
+  instantly too, like `drive`/`thresh`); only the five face controls (plus
   meter selection) are exposed in the window, so Big Bottom, mid/side and
   the two-band split are set from presets/CLI.
 
@@ -599,8 +680,9 @@ pickers lock). It also writes `build/smoke.png`.
 src/huruexciter_dsp.{c,h}      exciter DSP core: HPF (biquad or linear-phase
                                FIR), oversampled harmonic creator, gate, DC
                                blocker, MIX2 allpass, Big Bottom sidechain,
-                               mid/side transform, two-band LR4 split,
-                               linear-phase FIR, noise/hum, gain metering
+                               mid/side transform, two-band LR4 split +
+                               per-band tuning, linear-phase FIR, noise/hum,
+                               gain metering
 src/huruexciter_presets.c      preset defaults/clamp/parser/printer
 src/huruexciter_shared.{c,h}   GUI <-> plugin mmap struct + seqlock helpers
 src/huruexciter_ladspa.c       LADSPA plugin (id 25001, label huruexciter_ax)

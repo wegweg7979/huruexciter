@@ -16,8 +16,8 @@
 
 #define HX_BINS        GLUE_BINS
 #define HX_FFT_N       GLUE_FFT_N
-#define HX_SHARED_MAGIC 0x48584535u /* "HXE5" */
-#define HX_SCHEMA       5u
+#define HX_SHARED_MAGIC 0x48584536u /* "HXE6" */
+#define HX_SCHEMA       6u
 #define HX_SHARED_SIZE  (1u * 1024u * 1024u)
 
 typedef struct {

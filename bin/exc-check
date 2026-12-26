@@ -24,6 +24,7 @@ echo "== CLI overrides show up in print-config"
     --input-db -2 --output-db 1.5 --noise 4 --mains 60 --hp 900 \
     --drive 15 --bias 0.5 --thresh -38 --phase 1100 --oversample 2 \
     --stereo ms --bb 7.5 --bb-freq 140 --bands 2 --split 3000 --hi-mix 7.5 \
+    --lo-drive 21 --hi-drive inherit --lo-thresh -30 --hi-thresh inherit \
     --linear-phase on > "$tmp/ov.txt"
 grep -q '^mode = ax$' "$tmp/ov.txt" \
     && grep -q '^ax_mix = 3.50$' "$tmp/ov.txt" \
@@ -43,6 +44,10 @@ grep -q '^mode = ax$' "$tmp/ov.txt" \
     && grep -q '^bands = 2$' "$tmp/ov.txt" \
     && grep -q '^split = 3000.0$' "$tmp/ov.txt" \
     && grep -q '^hi_mix = 7.50$' "$tmp/ov.txt" \
+    && grep -q '^lo_drive = 21.00$' "$tmp/ov.txt" \
+    && grep -q '^hi_drive = inherit$' "$tmp/ov.txt" \
+    && grep -q '^lo_thresh = -30.0$' "$tmp/ov.txt" \
+    && grep -q '^hi_thresh = inherit$' "$tmp/ov.txt" \
     && grep -q '^linear_phase = on$' "$tmp/ov.txt" \
     || { echo "FAIL: overrides missing from print-config:"; cat "$tmp/ov.txt"; exit 1; }
 echo "ok  all CLI overrides appear in print-config"
@@ -203,6 +208,49 @@ print(f"ok  CLI two-band: A3 {a3_b:.4f} (bands=1 {a3_b1:.4f}), B8 {b8_b:.4f} "
 assert a3_b > 0.002 and b8_b > 0.002 and a3_b < a3_b1 * 0.5 and b8_b > b8_b1 * 1.2
 assert sep_b8 < -20.0 and sep_a3 < -20.0
 assert db(amp(lo, 3000), a3_b) > -3.0 and db(amp(hi, 8000), b8_b) > -3.0
+PY
+
+echo "== CLI raw: per-band tuning (drive/threshold overrides, inherit == absent)"
+pb_common="--raw --rate 48000 --mode mix1 --drive 18 --thresh -42 --input-db 0 --output-db 0 --noise 0 --split 2500 --bands 2 --ax-mix 10 --hi-mix 10"
+# shellcheck disable=SC2086
+./huruexciter $pb_common < "$tmp/in2b.raw" > "$tmp/pb_inh.raw"
+# shellcheck disable=SC2086
+./huruexciter $pb_common --lo-drive 30 --hi-drive 0 < "$tmp/in2b.raw" > "$tmp/pb_lo30hi0.raw"
+# shellcheck disable=SC2086
+./huruexciter $pb_common --lo-drive 18 --hi-drive 18 --lo-thresh -42 --hi-thresh -42 < "$tmp/in2b.raw" > "$tmp/pb_eq.raw"
+# shellcheck disable=SC2086
+./huruexciter $pb_common --lo-thresh -45 --hi-thresh -6 < "$tmp/in2b.raw" > "$tmp/pb_tlo.raw"
+# shellcheck disable=SC2086
+./huruexciter $pb_common --lo-thresh -6 --hi-thresh -45 < "$tmp/in2b.raw" > "$tmp/pb_thi.raw"
+cmp "$tmp/pb_inh.raw" "$tmp/pb_eq.raw" \
+    && echo "ok  CLI per-band: numbers equal to drive/thresh render bit-identically to inherit" \
+    || { echo "FAIL: CLI per-band inherit != equal numbers"; exit 1; }
+python3 - "$tmp" <<'PY'
+import sys, array, math
+tmp = sys.argv[1]
+def load(p):
+    a = array.array('f'); a.frombytes(open(p,'rb').read()); return a[0::2]
+def amp(sig, f, start=24000, n=24000):
+    s = t = 0.0
+    for i in range(start, start + n):
+        ph = 2 * math.pi * f * i / 48000
+        s += sig[i] * math.cos(ph); t += sig[i] * math.sin(ph)
+    return 2 * math.hypot(s, t) / n
+def db(a, b):
+    return 20 * math.log10((a + 1e-12) / (b + 1e-12))
+inh, d30, tlo, thi = (load(tmp + '/pb_inh.raw'), load(tmp + '/pb_lo30hi0.raw'),
+                      load(tmp + '/pb_tlo.raw'), load(tmp + '/pb_thi.raw'))
+da3 = db(amp(d30, 3000), amp(inh, 3000))
+db8 = db(amp(d30, 8000), amp(inh, 8000))
+db12 = db(amp(d30, 12000), amp(inh, 12000))
+print(f"ok  CLI per-band drive lo=30/hi=0 vs inherit: A3 {da3:+.1f} dB, "
+      f"B8 {db8:+.1f} dB, B12 {db12:+.1f} dB")
+assert da3 > 3.0 and db8 < -20.0 and db12 < -20.0
+ta3 = db(amp(tlo, 3000), amp(inh, 3000)); tb8 = db(amp(tlo, 8000), amp(inh, 8000))
+ua3 = db(amp(thi, 3000), amp(inh, 3000)); ub8 = db(amp(thi, 8000), amp(inh, 8000))
+print(f"ok  CLI per-band thresh lo=-45/hi=-6 vs inherit: A3 {ta3:+.2f} dB, "
+      f"B8 {tb8:+.1f} dB; swapped: A3 {ua3:+.1f} dB, B8 {ub8:+.2f} dB")
+assert ta3 > -3.0 and tb8 < -20.0 and ub8 > -3.0 and ua3 < -10.0
 PY
 
 echo "== CLI raw: linear-phase FIR HPF (AX at fc, zero phase after the FIR delay)"

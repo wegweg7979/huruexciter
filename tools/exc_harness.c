@@ -13,7 +13,11 @@
  * passthrough, and the stereo preset key), and the two-band mode (LR4
  * split at 2500 Hz on a 1 kHz + 4 kHz two-tone probe: per-band harmonic
  * separation in dB, linear hi_mix scaling, per-band gating, AX ignoring
- * both mixes, extreme-setting bounds, chunk invariance, preset keys), and
+ * both mixes, extreme-setting bounds, chunk invariance, preset keys), the
+ * per-band tuning overrides (lo/hi drive and threshold: drive/threshold
+ * separation on the same probe, inherit == a number equal to the shared
+ * value, bands=1 ignoring the overrides, clamps and the sentinel, preset
+ * round-trip, extreme coexistence), and
  * the linear-phase FIR high-pass (magnitude vs the Butterworth target over
  * 20 Hz..18 kHz by engine tone probes and the coefficient DTFT, zero group
  * delay vs the minimum-phase biquad, the +HX_FIR_D dry-delay/latency growth,
@@ -1316,6 +1320,269 @@ int main(void)
             remove(pa); remove(pb);
         }
         free(r_b1); free(r_both); free(r_lo); free(r_hi); free(r_hi5);
+    }
+
+    /* ---- per-band tuning (lo/hi drive + threshold overrides) ----
+     * Same two-tone probe and baseline as the two-band block above
+     * (MIX1, ax_mix = hi_mix = 10, split 2500 Hz, shared drive 18 dB,
+     * shared thresh -42 dB, 0.10 + 0.10 tones, settled second half).
+     * The defaults (all four overrides inherit) are the reference. */
+    {
+        HxPreset pb = base;
+        pb.mode = HX_MODE_MIX1;
+        pb.ax_mix = 10.0f;
+        pb.bands = 2;
+        pb.split_hz = 2500.0f;
+        pb.hi_mix = 10.0f;
+        pb.input_db = 0.0f;
+        pb.output_db = 0.0f;
+        pb.noise = 0.0f;
+        pb.mains_hz = 0;
+        pb.drive_db = 18.0f;
+        pb.thresh_db = -42.0f;
+        pb.bb = 0.0f;
+        pb.stereo = HX_STEREO_LR;
+        const int total = 48000;
+
+        float *r_inh = render_two(&pb, 0.10, 0.10, total, 0);
+        double inh_a3 = two_amp(r_inh, 3000.0), inh_b8 = two_amp(r_inh, 8000.0);
+        double inh_b12 = two_amp(r_inh, 12000.0);
+
+        /* drive separation: lo 30 / hi 0 against the shared 18 dB. The low
+         * band gets more drive (its 3 kHz rises) while the high band is
+         * driven at unity (its 8/12 kHz harmonics collapse). */
+        HxPreset pd = pb;
+        pd.lo_drive = 30.0f; pd.hi_drive = 0.0f;
+        float *r_pd = render_two(&pd, 0.10, 0.10, total, 0);
+        double d_a3 = 20.0 * log10((two_amp(r_pd, 3000.0) + 1e-12) / (inh_a3 + 1e-12));
+        double d_b8 = 20.0 * log10((two_amp(r_pd, 8000.0) + 1e-12) / (inh_b8 + 1e-12));
+        double d_b12 = 20.0 * log10((two_amp(r_pd, 12000.0) + 1e-12) / (inh_b12 + 1e-12));
+        CHECK(d_b8 < -20.0 && d_b12 < -20.0 && d_a3 > 3.0,
+              "per-band drive lo=30/hi=0 (shared 18 dB): B harmonics collapse "
+              "(8 kHz %+.1f dB, 12 kHz %+.1f dB) while A 3 kHz rises %+.1f dB",
+              d_b8, d_b12, d_a3);
+        free(r_pd);
+
+        /* the swap: lo at unity kills A's harmonics, hi at 30 dB drives
+         * B's 12 kHz far up (the 8 kHz line moves less at this level --
+         * the normalized tanh saturates) */
+        pd.lo_drive = 0.0f; pd.hi_drive = 30.0f;
+        float *r_ps = render_two(&pd, 0.10, 0.10, total, 0);
+        double s_a3 = 20.0 * log10((two_amp(r_ps, 3000.0) + 1e-12) / (inh_a3 + 1e-12));
+        double s_b8 = 20.0 * log10((two_amp(r_ps, 8000.0) + 1e-12) / (inh_b8 + 1e-12));
+        double s_b12 = 20.0 * log10((two_amp(r_ps, 12000.0) + 1e-12) / (inh_b12 + 1e-12));
+        CHECK(s_a3 < -10.0 && s_b12 > 6.0,
+              "per-band drive lo=0/hi=30 (swap): A 3 kHz collapses %+.1f dB "
+              "while B 12 kHz rises %+.1f dB (8 kHz %+.1f dB)", s_a3, s_b12, s_b8);
+        free(r_ps);
+
+        /* inherit semantics: a number equal to the shared value renders
+         * bit-identically to inherit, and lo=hi=D renders bit-identically
+         * to a preset using the shared drive=D */
+        {
+            HxPreset pe = pb;
+            pe.lo_drive = 18.0f; pe.hi_drive = 18.0f;
+            pe.lo_thresh = -42.0f; pe.hi_thresh = -42.0f;
+            float *r_pe = render_two(&pe, 0.10, 0.10, total, 0);
+            int diff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (r_pe[i] != r_inh[i]) ++diff;
+            CHECK(diff == 0,
+                  "per-band inherit == explicit numbers equal to drive/thresh "
+                  "(lo=hi=18 dB, thresh -42 dB: %d differing samples)", diff);
+            free(r_pe);
+
+            HxPreset p24a = pb, p24b = pb;
+            p24a.drive_db = 24.0f;
+            p24b.lo_drive = 24.0f; p24b.hi_drive = 24.0f;
+            float *r_24a = render_two(&p24a, 0.10, 0.10, total, 0);
+            float *r_24b = render_two(&p24b, 0.10, 0.10, total, 0);
+            diff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (r_24a[i] != r_24b[i]) ++diff;
+            CHECK(diff == 0,
+                  "per-band lo=hi=24 dB == shared drive=24 dB (%d differing "
+                  "samples)", diff);
+            free(r_24a); free(r_24b);
+        }
+
+        /* threshold separation: with both tones at 0.10 (-20 dBFS band
+         * peaks after the crossover), a -45 dBFS threshold leaves that
+         * band's gate fully open while -6 dBFS keeps the other shut. */
+        {
+            HxPreset pt = pb;
+            pt.lo_thresh = -45.0f; pt.hi_thresh = -6.0f;
+            float *r_pt = render_two(&pt, 0.10, 0.10, total, 0);
+            double t_a3 = 20.0 * log10((two_amp(r_pt, 3000.0) + 1e-12) / (inh_a3 + 1e-12));
+            double t_b8 = 20.0 * log10((two_amp(r_pt, 8000.0) + 1e-12) / (inh_b8 + 1e-12));
+            double t_b12 = 20.0 * log10((two_amp(r_pt, 12000.0) + 1e-12) / (inh_b12 + 1e-12));
+            CHECK(t_a3 > -3.0 && t_b8 < -20.0 && t_b12 < -20.0,
+                  "per-band thresh lo=-45/hi=-6 dBFS: only the low band "
+                  "excites (A 3 kHz %+.2f dB, B 8 kHz %+.1f dB, 12 kHz "
+                  "%+.1f dB vs inherit)", t_a3, t_b8, t_b12);
+            free(r_pt);
+
+            pt.lo_thresh = -6.0f; pt.hi_thresh = -45.0f;
+            r_pt = render_two(&pt, 0.10, 0.10, total, 0);
+            double u_a2 = 20.0 * log10((two_amp(r_pt, 2000.0) + 1e-12) /
+                                       (two_amp(r_inh, 2000.0) + 1e-12));
+            double u_a3 = 20.0 * log10((two_amp(r_pt, 3000.0) + 1e-12) / (inh_a3 + 1e-12));
+            double u_b8 = 20.0 * log10((two_amp(r_pt, 8000.0) + 1e-12) / (inh_b8 + 1e-12));
+            CHECK(u_b8 > -3.0 && u_a3 < -10.0 && u_a2 < -20.0,
+                  "per-band thresh lo=-6/hi=-45 dBFS (swap): only the high "
+                  "band excites (B 8 kHz %+.2f dB, A 3 kHz %+.1f dB, "
+                  "2 kHz %+.1f dB vs inherit)", u_b8, u_a3, u_a2);
+            free(r_pt);
+        }
+
+        /* bands = 1: the overrides are unused, single band keeps the
+         * shared drive/thresh exactly */
+        {
+            HxPreset p1a = pb, p1b = pb;
+            p1a.bands = 1;
+            p1b.bands = 1;
+            p1b.lo_drive = 30.0f; p1b.hi_drive = 0.0f;
+            p1b.lo_thresh = 0.0f; p1b.hi_thresh = -60.0f;
+            float *r_1a = render_two(&p1a, 0.10, 0.10, total, 0);
+            float *r_1b = render_two(&p1b, 0.10, 0.10, total, 0);
+            int diff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (r_1a[i] != r_1b[i]) ++diff;
+            CHECK(diff == 0,
+                  "per-band overrides are unused with bands=1 (%d differing "
+                  "samples)", diff);
+            free(r_1a); free(r_1b);
+        }
+
+        /* clamps and the sentinel: ordinary out-of-range values clamp like
+         * drive/thresh; the sentinel survives and is the default */
+        {
+            HxPreset c = pb;
+            c.lo_drive = 99.0f; c.hi_drive = -5.0f;
+            c.lo_thresh = 10.0f; c.hi_thresh = -90.0f;
+            hx_preset_clamp(&c);
+            double ld_hi = c.lo_drive, hd_lo = c.hi_drive;
+            double lt_hi = c.lo_thresh, ht_lo = c.hi_thresh;
+            c.lo_drive = HX_DRIVE_INHERIT; c.hi_drive = HX_DRIVE_INHERIT;
+            c.lo_thresh = HX_THRESH_INHERIT; c.hi_thresh = HX_THRESH_INHERIT;
+            hx_preset_clamp(&c);
+            HxPreset def;
+            hx_preset_default(&def);
+            CHECK(ld_hi == 30.0 && hd_lo == 0.0 && lt_hi == 0.0 && ht_lo == -60.0 &&
+                  c.lo_drive == HX_DRIVE_INHERIT && c.hi_drive == HX_DRIVE_INHERIT &&
+                  c.lo_thresh == HX_THRESH_INHERIT &&
+                  c.hi_thresh == HX_THRESH_INHERIT &&
+                  def.lo_drive == HX_DRIVE_INHERIT &&
+                  def.hi_drive == HX_DRIVE_INHERIT &&
+                  def.lo_thresh == HX_THRESH_INHERIT &&
+                  def.hi_thresh == HX_THRESH_INHERIT,
+                  "per-band clamp (drive 99/-5 -> %.1f/%.1f dB, thresh "
+                  "10/-90 -> %.1f/%.1f dB) and sentinel preserved/default",
+                  ld_hi, hd_lo, lt_hi, ht_lo);
+        }
+
+        /* preset round-trip (number and inherit) + print, and an old file
+         * without the keys loading inherit and rendering as inherit */
+        {
+            HxPreset p = pb;
+            p.lo_drive = 24.5f; p.hi_drive = HX_DRIVE_INHERIT;
+            p.lo_thresh = -30.0f; p.hi_thresh = -12.0f;
+            const char *path = "exc_harness_pb_rt.exc";
+            CHECK(hx_preset_save_file(path, &p) == 0, "per-band preset saves");
+            HxPreset got;
+            char err[256] = "";
+            int rc = hx_preset_parse_file(path, &got, err, sizeof(err));
+            CHECK(rc == 0 && fabsf(got.lo_drive - 24.5f) < 0.01f &&
+                  got.hi_drive == HX_DRIVE_INHERIT &&
+                  fabsf(got.lo_thresh + 30.0f) < 0.06f &&
+                  fabsf(got.hi_thresh + 12.0f) < 0.06f,
+                  "per-band preset round-trip (lo_drive %.2f, hi_drive "
+                  "inherit, lo_thresh %.1f, hi_thresh %.1f dB)",
+                  (double)got.lo_drive, (double)got.lo_thresh,
+                  (double)got.hi_thresh);
+            remove(path);
+
+            g_print_buf[0] = 0; g_print_len = 0;
+            hx_preset_print(&p, collect_line, NULL);
+            CHECK(strstr(g_print_buf, "lo_drive = 24.50\n") &&
+                  strstr(g_print_buf, "hi_drive = inherit\n") &&
+                  strstr(g_print_buf, "lo_thresh = -30.0\n") &&
+                  strstr(g_print_buf, "hi_thresh = -12.0\n"),
+                  "per-band keys print (numbers and inherit)");
+
+            const char *pa = "exc_harness_pb_old.exc";
+            const char *head =
+                "mode = mix1\nmeter = out\ninput = 0.00\nax_mix = 10.00\n"
+                "output = 0.00\nnoise = 0.00\nmains = off\nhp = 800.0\n"
+                "drive = 18.00\nbias = 0.350\nthresh = -42.0\nphase = 1250.0\n"
+                "oversample = 4\nbands = 2\nsplit = 2500.0\nhi_mix = 10.00\n";
+            FILE *fa = fopen(pa, "w");
+            CHECK(fa != NULL, "per-band old preset file written");
+            if (fa) { fputs(head, fa); fclose(fa); }
+            HxPreset qa;
+            err[0] = 0;
+            int ra = hx_preset_parse_file(pa, &qa, err, sizeof(err));
+            float *ro = ra == 0 ? render_two(&qa, 0.10, 0.10, total, 0) : NULL;
+            int odiff = -1;
+            if (ro) {
+                odiff = 0;
+                for (int i = 0; i < 2 * total; ++i) if (ro[i] != r_inh[i]) ++odiff;
+                free(ro);
+            }
+            CHECK(ra == 0 && qa.lo_drive == HX_DRIVE_INHERIT &&
+                  qa.hi_drive == HX_DRIVE_INHERIT &&
+                  qa.lo_thresh == HX_THRESH_INHERIT &&
+                  qa.hi_thresh == HX_THRESH_INHERIT && odiff == 0,
+                  "per-band old preset loads inherit and renders exactly "
+                  "as inherit (%d differing samples)", odiff);
+            remove(pa);
+        }
+
+        /* coexistence: stereo=ms + linear_phase + bands=2 with extreme
+         * per-band values, every mode finite and bounded */
+        {
+            int bad = 0;
+            double peak = 0.0;
+            int modes[4] = {HX_MODE_BP, HX_MODE_MIX1, HX_MODE_MIX2, HX_MODE_AX};
+            for (int k = 0; k < 4; ++k) {
+                HxPreset ex = pb;
+                ex.mode = modes[k];
+                ex.stereo = HX_STEREO_MS;
+                ex.linear_phase = 1;
+                ex.drive_db = 36.0f;
+                ex.lo_drive = 30.0f; ex.hi_drive = 0.0f;
+                ex.lo_thresh = -60.0f; ex.hi_thresh = 0.0f;
+                ex.bias = 0.8f;
+                ex.input_db = 18.0f;
+                ex.output_db = 18.0f;
+                ex.noise = 10.0f;
+                ex.mains_hz = 60;
+                ex.bb = 10.0f;
+                float *eb = render_two(&ex, 0.10, 0.10, total, 0);
+                for (int i = 0; i < 2 * total; ++i) {
+                    if (!isfinite(eb[i])) ++bad;
+                    if (fabs(eb[i]) > peak) peak = fabs(eb[i]);
+                }
+                free(eb);
+            }
+            CHECK(bad == 0 && peak < 100.0,
+                  "per-band extreme (MS + linear_phase + bands=2, lo/hi "
+                  "drive 30/0 dB, thresh -60/0 dBFS, all modes) stays "
+                  "finite and bounded (peak %.1f, bad %d)", peak, bad);
+        }
+
+        /* chunk size does not change the render with overrides set */
+        {
+            HxPreset pc = pb;
+            pc.lo_drive = 30.0f; pc.hi_drive = 6.0f;
+            pc.lo_thresh = -30.0f; pc.hi_thresh = -50.0f;
+            float *ref = render_two(&pc, 0.10, 0.10, total, 0);
+            float *c512 = render_two(&pc, 0.10, 0.10, total, 512);
+            int diff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (ref[i] != c512[i]) ++diff;
+            CHECK(diff == 0,
+                  "per-band chunk-size invariance (512-frame chunks vs "
+                  "whole buffer: %d differing samples)", diff);
+            free(ref); free(c512);
+        }
+        free(r_inh);
     }
 
     /* ---- linear-phase (zero-phase FIR) exciter high-pass ----

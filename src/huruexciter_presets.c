@@ -105,6 +105,12 @@ void hx_preset_default(HxPreset *p)
     p->split_hz = 2500.0f;
     p->hi_mix = 5.0f;
     p->linear_phase = 0;
+    /* per-band overrides default to inherit (the shared drive/thresh), so
+     * a preset without the keys is exactly the pre-override behaviour */
+    p->lo_drive = HX_DRIVE_INHERIT;
+    p->hi_drive = HX_DRIVE_INHERIT;
+    p->lo_thresh = HX_THRESH_INHERIT;
+    p->hi_thresh = HX_THRESH_INHERIT;
 }
 
 void hx_preset_clamp(HxPreset *p)
@@ -132,6 +138,12 @@ void hx_preset_clamp(HxPreset *p)
     p->split_hz = clampf(p->split_hz, 500.0f, 10000.0f);
     p->hi_mix = clampf(p->hi_mix, 0.0f, 10.0f);
     if (p->linear_phase != 0 && p->linear_phase != 1) p->linear_phase = 0;
+    /* per-band overrides clamp like drive/thresh, except that the inherit
+     * sentinel itself is preserved */
+    if (p->lo_drive != HX_DRIVE_INHERIT) p->lo_drive = clampf(p->lo_drive, 0.0f, 30.0f);
+    if (p->hi_drive != HX_DRIVE_INHERIT) p->hi_drive = clampf(p->hi_drive, 0.0f, 30.0f);
+    if (p->lo_thresh != HX_THRESH_INHERIT) p->lo_thresh = clampf(p->lo_thresh, -60.0f, 0.0f);
+    if (p->hi_thresh != HX_THRESH_INHERIT) p->hi_thresh = clampf(p->hi_thresh, -60.0f, 0.0f);
 }
 
 static char *trim(char *s)
@@ -229,6 +241,14 @@ int hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn)
         } else if (!strcmp(key, "linear_phase")) {
             /* like stereo, anything that is not "on" clamps to off */
             p->linear_phase = !strcmp(val, "on") ? 1 : 0;
+        } else if (!strcmp(key, "lo_drive")) {
+            p->lo_drive = !strcmp(val, "inherit") ? HX_DRIVE_INHERIT : (float)atof(val);
+        } else if (!strcmp(key, "hi_drive")) {
+            p->hi_drive = !strcmp(val, "inherit") ? HX_DRIVE_INHERIT : (float)atof(val);
+        } else if (!strcmp(key, "lo_thresh")) {
+            p->lo_thresh = !strcmp(val, "inherit") ? HX_THRESH_INHERIT : (float)atof(val);
+        } else if (!strcmp(key, "hi_thresh")) {
+            p->hi_thresh = !strcmp(val, "inherit") ? HX_THRESH_INHERIT : (float)atof(val);
         } else {
             if (err) snprintf(err, errn, "%s:%d: unknown key '%s'", path, lineno, key);
             fclose(f);
@@ -287,6 +307,14 @@ int hx_preset_save_file(const char *path, const HxPreset *p)
     fprintf(f, "bands = %d\n", p->bands);
     fprintf(f, "split = %.1f\n", (double)p->split_hz);
     fprintf(f, "hi_mix = %.2f\n", (double)p->hi_mix);
+    if (p->lo_drive == HX_DRIVE_INHERIT) fprintf(f, "lo_drive = inherit\n");
+    else fprintf(f, "lo_drive = %.2f\n", (double)p->lo_drive);
+    if (p->hi_drive == HX_DRIVE_INHERIT) fprintf(f, "hi_drive = inherit\n");
+    else fprintf(f, "hi_drive = %.2f\n", (double)p->hi_drive);
+    if (p->lo_thresh == HX_THRESH_INHERIT) fprintf(f, "lo_thresh = inherit\n");
+    else fprintf(f, "lo_thresh = %.1f\n", (double)p->lo_thresh);
+    if (p->hi_thresh == HX_THRESH_INHERIT) fprintf(f, "hi_thresh = inherit\n");
+    else fprintf(f, "hi_thresh = %.1f\n", (double)p->hi_thresh);
     fprintf(f, "linear_phase = %s\n", hx_linear_phase_name(p->linear_phase));
     return fclose(f) == 0 ? 0 : -1;
 }
@@ -332,6 +360,18 @@ void hx_preset_print(const HxPreset *p, void (*out)(const char *line, void *ud),
     snprintf(line, sizeof(line), "split = %.1f", (double)p->split_hz);
     out(line, ud);
     snprintf(line, sizeof(line), "hi_mix = %.2f", (double)p->hi_mix);
+    out(line, ud);
+    if (p->lo_drive == HX_DRIVE_INHERIT) snprintf(line, sizeof(line), "lo_drive = inherit");
+    else snprintf(line, sizeof(line), "lo_drive = %.2f", (double)p->lo_drive);
+    out(line, ud);
+    if (p->hi_drive == HX_DRIVE_INHERIT) snprintf(line, sizeof(line), "hi_drive = inherit");
+    else snprintf(line, sizeof(line), "hi_drive = %.2f", (double)p->hi_drive);
+    out(line, ud);
+    if (p->lo_thresh == HX_THRESH_INHERIT) snprintf(line, sizeof(line), "lo_thresh = inherit");
+    else snprintf(line, sizeof(line), "lo_thresh = %.1f", (double)p->lo_thresh);
+    out(line, ud);
+    if (p->hi_thresh == HX_THRESH_INHERIT) snprintf(line, sizeof(line), "hi_thresh = inherit");
+    else snprintf(line, sizeof(line), "hi_thresh = %.1f", (double)p->hi_thresh);
     out(line, ud);
     snprintf(line, sizeof(line), "linear_phase = %s",
              hx_linear_phase_name(p->linear_phase));

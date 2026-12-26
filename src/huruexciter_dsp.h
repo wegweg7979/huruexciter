@@ -27,6 +27,12 @@
  * amount (the low band uses ax_mix, the high band hi_mix). bands = 1 (the
  * default) is the single-band path above, bit-identical.
  *
+ * Per-band tuning (`bands = 2` only): lo_drive/hi_drive and lo_thresh/
+ * hi_thresh optionally override drive_db/thresh_db per sub-band. The
+ * sentinel values HX_DRIVE_INHERIT / HX_THRESH_INHERIT mean "inherit the
+ * shared drive_db / thresh_db", so an absent key (the default) is exactly
+ * the pre-override behaviour. With bands = 1 the overrides are unused.
+ *
  * Linear-phase mode (`linear_phase = on`, preset/CLI tuning): the 2nd-order
  * Butterworth high-pass is replaced by a zero-phase (linear-phase) FIR with
  * the same magnitude response and a fixed delay of HX_FIR_D samples; the dry
@@ -77,6 +83,13 @@ typedef enum {
     HX_STEREO_COUNT
 } HxStereo;
 
+/* Per-band override sentinels: far outside the valid ranges so ordinary
+ * out-of-range values still clamp in (drive < 0 -> 0, thresh > 0 -> 0)
+ * while the sentinel itself survives hx_preset_clamp() and reads back as
+ * "inherit" in preset text. */
+#define HX_DRIVE_INHERIT  (-1000.0f) /* lo_drive / hi_drive: use drive_db */
+#define HX_THRESH_INHERIT (1000.0f)  /* lo_thresh / hi_thresh: use thresh_db */
+
 typedef struct {
     int mode;            /* HxMode */
     float input_db;      /* -18..+18 input gain */
@@ -100,6 +113,12 @@ typedef struct {
     float split_hz;      /* two-band crossover frequency (500..10000 Hz) */
     float hi_mix;        /* high-band harmonic amount (0..10, bands=2 only) */
     int linear_phase;    /* 0 = minimum-phase HPF (default), 1 = zero-phase FIR HPF */
+    float lo_drive;      /* low-band drive override (0..30 dB, bands=2 only;
+                            HX_DRIVE_INHERIT = use drive_db, the default) */
+    float hi_drive;      /* high-band drive override (same range / sentinel) */
+    float lo_thresh;     /* low-band gate threshold override (-60..0 dBFS,
+                            bands=2 only; HX_THRESH_INHERIT = use thresh_db) */
+    float hi_thresh;     /* high-band gate threshold override (same range) */
 } HxPreset;
 
 /* Linear-phase exciter high-pass: a fixed odd-length symmetric FIR with the

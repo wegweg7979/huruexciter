@@ -150,6 +150,30 @@ void GuiTests::defaultsAndClamping()
     badLp.linear_phase = 1;
     exc.setRawPreset(badLp);
     QCOMPARE(exc.rawPreset().linear_phase, 1);
+
+    /* per-band tuning (no face control): the model keeps the four
+     * overrides, defaults are the inherit sentinels, and the clamp sends
+     * ordinary out-of-range values to the drive/thresh bounds while the
+     * sentinel itself survives */
+    QCOMPARE(exc.rawPreset().lo_drive, HX_DRIVE_INHERIT);
+    QCOMPARE(exc.rawPreset().hi_drive, HX_DRIVE_INHERIT);
+    QCOMPARE(exc.rawPreset().lo_thresh, HX_THRESH_INHERIT);
+    QCOMPARE(exc.rawPreset().hi_thresh, HX_THRESH_INHERIT);
+    HxPreset badPb = factoryPreset();
+    badPb.lo_drive = 99.0f;
+    badPb.hi_drive = -5.0f;
+    badPb.lo_thresh = 10.0f;
+    badPb.hi_thresh = -90.0f;
+    exc.setRawPreset(badPb);
+    QCOMPARE(exc.rawPreset().lo_drive, 30.0f);
+    QCOMPARE(exc.rawPreset().hi_drive, 0.0f);
+    QCOMPARE(exc.rawPreset().lo_thresh, 0.0f);
+    QCOMPARE(exc.rawPreset().hi_thresh, -60.0f);
+    badPb.lo_drive = HX_DRIVE_INHERIT;
+    badPb.lo_thresh = HX_THRESH_INHERIT;
+    exc.setRawPreset(badPb);
+    QCOMPARE(exc.rawPreset().lo_drive, HX_DRIVE_INHERIT);
+    QCOMPARE(exc.rawPreset().lo_thresh, HX_THRESH_INHERIT);
 }
 
 void GuiTests::undoRedo()
@@ -212,6 +236,10 @@ void GuiTests::presetRoundTrip()
     p.split_hz = 3200.0f;
     p.hi_mix = 7.5f;
     p.linear_phase = 1;
+    p.lo_drive = 21.5f;
+    p.hi_drive = HX_DRIVE_INHERIT;
+    p.lo_thresh = -30.0f;
+    p.hi_thresh = -12.0f;
     p.meter = HX_METER_AX;
     exc.setRawPreset(p);
 
@@ -240,6 +268,10 @@ void GuiTests::presetRoundTrip()
     QVERIFY(qAbs(got.split_hz - 3200.0f) < 1e-2);
     QVERIFY(qAbs(got.hi_mix - 7.5f) < 1e-3);
     QCOMPARE(got.linear_phase, 1);
+    QVERIFY(qAbs(got.lo_drive - 21.5f) < 1e-2);
+    QCOMPARE(got.hi_drive, HX_DRIVE_INHERIT);
+    QVERIFY(qAbs(got.lo_thresh + 30.0f) < 1e-2);
+    QVERIFY(qAbs(got.hi_thresh + 12.0f) < 1e-2);
 }
 
 void GuiTests::sharedRoundTrip()
@@ -255,6 +287,10 @@ void GuiTests::sharedRoundTrip()
     p.split_hz = 1800.0f;
     p.hi_mix = 3.25f;
     p.linear_phase = 1;
+    p.lo_drive = 9.0f;
+    p.hi_drive = 27.0f;
+    p.lo_thresh = -18.0f;
+    p.hi_thresh = HX_THRESH_INHERIT;
     exc.setRawPreset(p);
     exc.setAxMix(5.5);
     HxShared *sh = exc.shared();
@@ -268,6 +304,10 @@ void GuiTests::sharedRoundTrip()
     QVERIFY(qAbs(got.split_hz - 1800.0f) < 1e-3);
     QVERIFY(qAbs(got.hi_mix - 3.25f) < 1e-3);
     QCOMPARE(got.linear_phase, 1);
+    QVERIFY(qAbs(got.lo_drive - 9.0f) < 1e-3);
+    QVERIFY(qAbs(got.hi_drive - 27.0f) < 1e-3);
+    QVERIFY(qAbs(got.lo_thresh + 18.0f) < 1e-3);
+    QCOMPARE(got.hi_thresh, HX_THRESH_INHERIT);
     QVERIFY(qAbs(got.ax_mix - 5.5f) < 1e-3);
     QVERIFY(qAbs(got.noise - 3.0f) < 1e-3);
 }

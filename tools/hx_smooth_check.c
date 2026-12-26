@@ -389,6 +389,99 @@ int main(void)
         free(buf);
     }
 
+    /* live per-band override changes (hi_drive, lo_thresh) follow
+     * drive_db/thresh_db in control_update: topology tunings, so they
+     * apply instantly on the next control block (not the ~10 ms blend),
+     * stay finite, and settle to the new band tuning. Probe: 1 kHz +
+     * 4 kHz (0.10 each), MIX1, bands=2, split 2500 Hz, shared drive
+     * 12 dB (hi_drive inherit); the 12 kHz level tracks the high band's
+     * drive and the 3 kHz level tracks the low band's gate. */
+    {
+        HxPreset base = p;
+        base.ax_mix = 10.0f;
+        base.bands = 2;
+        base.split_hz = 2500.0f;
+        base.hi_mix = 10.0f;
+        base.drive_db = 12.0f;
+        HxState st;
+        hx_init(&st, FS, 2);
+        hx_apply(&st, &base);
+        const int stage = 9600, meas = 4800;
+
+        float *buf = (float *)malloc(sizeof(float) * 2 * (size_t)stage);
+        fill_two(buf, stage);
+        for (int pos = 0; pos < stage; pos += 128) {
+            int m = stage - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        double b12_before = tone_amp_l(buf + 2 * (stage - meas), meas, 12000.0);
+        double a3_before = tone_amp_l(buf + 2 * (stage - meas), meas, 3000.0);
+        int bad = count_nonfinite(buf, stage);
+        free(buf);
+
+        HxPreset target = base;
+        target.hi_drive = 24.0f;
+        hx_apply_rt(&st, &target);
+        buf = (float *)malloc(sizeof(float) * 2 * (size_t)stage);
+        fill_two(buf, stage);
+        hx_process(&st, buf, 64); /* one control block */
+        int instant_drive = (st.cur.hi_drive == 24.0f);
+        for (int pos = 64; pos < stage; pos += 128) {
+            int m = stage - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        double b12_after = tone_amp_l(buf + 2 * (stage - meas), meas, 12000.0);
+        bad += count_nonfinite(buf, stage);
+        double drive_db = 20.0 * log10((b12_after + 1e-12) / (b12_before + 1e-12));
+        CHECK(instant_drive && bad == 0 && drive_db > 3.0,
+              "live hi_drive inherit(12 dB) -> 24 dB applies instantly "
+              "(cur %.1f after one block, %d non-finite, settled 12 kHz "
+              "%+.1f dB)", (double)st.cur.hi_drive, bad, drive_db);
+        free(buf);
+
+        target.lo_thresh = -6.0f;
+        hx_apply_rt(&st, &target);
+        buf = (float *)malloc(sizeof(float) * 2 * (size_t)stage);
+        fill_two(buf, stage);
+        hx_process(&st, buf, 64);
+        int instant_thresh = (st.cur.lo_thresh == -6.0f);
+        for (int pos = 64; pos < stage; pos += 128) {
+            int m = stage - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        double a3_after = tone_amp_l(buf + 2 * (stage - meas), meas, 3000.0);
+        bad = count_nonfinite(buf, stage);
+        double thresh_db = 20.0 * log10((a3_after + 1e-12) / (a3_before + 1e-12));
+        CHECK(instant_thresh && bad == 0 && thresh_db < -10.0,
+              "live lo_thresh inherit(-42 dBFS) -> -6 dBFS applies "
+              "instantly (cur %.1f after one block, %d non-finite, "
+              "settled 3 kHz %+.1f dB)", (double)st.cur.lo_thresh, bad,
+              thresh_db);
+        free(buf);
+
+        target.hi_drive = HX_DRIVE_INHERIT;
+        target.lo_thresh = HX_THRESH_INHERIT;
+        hx_apply_rt(&st, &target);
+        buf = (float *)malloc(sizeof(float) * 2 * (size_t)stage);
+        fill_two(buf, stage);
+        hx_process(&st, buf, 64);
+        int instant_back = (st.cur.hi_drive == HX_DRIVE_INHERIT &&
+                            st.cur.lo_thresh == HX_THRESH_INHERIT);
+        for (int pos = 64; pos < stage; pos += 128) {
+            int m = stage - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        double b12_back = tone_amp_l(buf + 2 * (stage - meas), meas, 12000.0);
+        bad = count_nonfinite(buf, stage);
+        double back_db = 20.0 * log10((b12_back + 1e-12) / (b12_before + 1e-12));
+        CHECK(instant_back && bad == 0 && fabs(back_db) < 3.0,
+              "live per-band overrides back to inherit apply instantly "
+              "and resettle (cur drive %.0f/thresh %.0f sentinel, %d "
+              "non-finite, 12 kHz %+.2f dB vs the inherit warm-up)",
+              (double)st.cur.hi_drive, (double)st.cur.lo_thresh, bad, back_db);
+        free(buf);
+    }
+
     /* live linear_phase (off <-> on) switch is a topology change like
      * mode: it applies instantly on the next control block via
      * hx_apply_rt, the dry alignment delay grows by HX_FIR_D, and the

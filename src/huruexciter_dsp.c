@@ -40,6 +40,16 @@
  *   BP:   unchanged (dry-only coloration path)
  * bands = 1 reduces every formula to the path above exactly.
  *
+ * Per-band tuning (bands = 2 only): each sub-band's gate threshold and
+ * shaper drive can be overridden with lo_thresh/hi_thresh and
+ * lo_drive/hi_drive; the inherit sentinel (the default) falls back to the
+ * shared thresh_db / drive_db, so inherit is bit-identical to the path
+ * above. Everything else (bias, hp_hz, the mixes, oversampling, phase,
+ * modes, Big Bottom, stereo, linear_phase, hiss/hum) stays shared.
+ * A live override change follows drive_db/thresh_db in control_update():
+ * those are topology tunings there, not part of the ~10 ms blend, so a
+ * per-band change also applies instantly on the next control block.
+ *
  * Linear-phase mode (linear_phase = on): the HPF is a symmetric FIR
  * (frequency-sampled Butterworth magnitude, Kaiser tapered, N = HX_FIR_N)
  * whose group delay HX_FIR_D replaces the biquad's phase lead with a pure
@@ -526,7 +536,11 @@ static void control_update(HxState *s)
                t->drive_db != c->drive_db || t->bias != c->bias ||
                t->thresh_db != c->thresh_db ||
                t->bands != c->bands || t->split_hz != c->split_hz ||
-               t->hi_mix != c->hi_mix;
+               t->hi_mix != c->hi_mix ||
+               /* per-band overrides apply like drive_db/thresh_db above:
+                * instantly (topology), not in the ~10 ms blend */
+               t->lo_drive != c->lo_drive || t->hi_drive != c->hi_drive ||
+               t->lo_thresh != c->lo_thresh || t->hi_thresh != c->hi_thresh;
     if (topo) { hx_apply(s, t); return; }
 
     float a = (float)(1.0 - exp(-HX_CTRL / (0.010 * (double)s->fs)));
@@ -656,6 +670,22 @@ static void process_chunk(HxState *s, float *buf, int frames,
     const float th_lin = powf(10.0f, p->thresh_db / 20.0f);
     const float hi_lin = th_lin * powf(10.0f, HX_GATE_RANGE_DB / 20.0f);
     const float th_span = hi_lin - th_lin > 1e-12f ? hi_lin - th_lin : 1e-12f;
+    /* per-band (bands = 2) effective drive/threshold: the sub-band override
+     * when set, else the shared drive_db/thresh_db. Computed with exactly
+     * the formulas above, so inherit is bit-identical to the pre-override
+     * path; the bands = 1 path below never reads these. */
+    float drive_b[2], denom_b[2], th_lin_b[2], th_span_b[2];
+    for (int b = 0; b < 2; ++b) {
+        float edb = b == 0 ? (p->lo_drive == HX_DRIVE_INHERIT ? p->drive_db : p->lo_drive)
+                           : (p->hi_drive == HX_DRIVE_INHERIT ? p->drive_db : p->hi_drive);
+        float et = b == 0 ? (p->lo_thresh == HX_THRESH_INHERIT ? p->thresh_db : p->lo_thresh)
+                          : (p->hi_thresh == HX_THRESH_INHERIT ? p->thresh_db : p->hi_thresh);
+        drive_b[b] = powf(10.0f, edb / 20.0f);
+        denom_b[b] = drive_b[b] * sech2 > 1e-6f ? drive_b[b] * sech2 : 1e-6f;
+        th_lin_b[b] = powf(10.0f, et / 20.0f);
+        float hi_b = th_lin_b[b] * powf(10.0f, HX_GATE_RANGE_DB / 20.0f);
+        th_span_b[b] = hi_b - th_lin_b[b] > 1e-12f ? hi_b - th_lin_b[b] : 1e-12f;
+    }
     const float dc_R = 1.0f - (float)(2.0 * M_PI * 20.0 / (double)s->fs);
     const float env_att = (float)exp(-1.0 / (0.0008 * (double)s->fs));
     const float env_rel = (float)exp(-1.0 / (0.120 * (double)s->fs));
@@ -716,11 +746,11 @@ static void process_chunk(HxState *s, float *buf, int frames,
                     cs->gate_env2[b] = a > cs->gate_env2[b]
                         ? a + env_att * (cs->gate_env2[b] - a)
                         : a + env_rel * (cs->gate_env2[b] - a);
-                    float gb = (float)((cs->gate_env2[b] - th_lin) / th_span);
+                    float gb = (float)((cs->gate_env2[b] - th_lin_b[b]) / th_span_b[b]);
                     if (gb < 0.0f) gb = 0.0f; else if (gb > 1.0f) gb = 1.0f;
                     gb = gb * gb * (3.0f - 2.0f * gb);
                     float fb = shape_os(cs->up2[b], cs->dn2[b], hbnd[b],
-                                        stages, drive, tanh_bias, denom);
+                                        stages, drive_b[b], tanh_bias, denom_b[b]);
                     float hb_d = delay_tick(&cs->h_dl2[b], hbnd[b],
                                             s->lat_i, s->lat_span, s->lat_w);
                     wet_b[b] = hb_d + gb * (fb - hb_d);

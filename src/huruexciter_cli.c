@@ -44,6 +44,10 @@ static void usage(FILE *out)
         "  --bands N           exciter sub-bands: 1 (default) or 2 (band-split)\n"
         "  --split HZ          two-band crossover frequency (500..10000, default 2500)\n"
         "  --hi-mix N          high-band harmonic amount, bands=2 (0..10, default 5)\n"
+        "  --lo-drive DB|inherit  low-band drive, bands=2 (0..30, default inherit)\n"
+        "  --hi-drive DB|inherit  high-band drive, bands=2 (0..30, default inherit)\n"
+        "  --lo-thresh DB|inherit  low-band gate threshold, bands=2 (-60..0, default inherit)\n"
+        "  --hi-thresh DB|inherit  high-band gate threshold, bands=2 (-60..0, default inherit)\n"
         "  --linear-phase on|off  zero-phase FIR exciter HPF (default off)\n"
         "  --rate HZ           sample rate for --raw / decode (1000..768000, default 48000)\n"
         "  --raw               raw f32le stereo on stdin -> stdout\n"
@@ -399,6 +403,18 @@ int main(int argc, char *argv[])
             p.split_hz = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--hi-mix") && i + 1 < argc) {
             p.hi_mix = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--lo-drive") && i + 1 < argc) {
+            const char *v = argv[++i];
+            p.lo_drive = !strcmp(v, "inherit") ? HX_DRIVE_INHERIT : (float)atof(v);
+        } else if (!strcmp(argv[i], "--hi-drive") && i + 1 < argc) {
+            const char *v = argv[++i];
+            p.hi_drive = !strcmp(v, "inherit") ? HX_DRIVE_INHERIT : (float)atof(v);
+        } else if (!strcmp(argv[i], "--lo-thresh") && i + 1 < argc) {
+            const char *v = argv[++i];
+            p.lo_thresh = !strcmp(v, "inherit") ? HX_THRESH_INHERIT : (float)atof(v);
+        } else if (!strcmp(argv[i], "--hi-thresh") && i + 1 < argc) {
+            const char *v = argv[++i];
+            p.hi_thresh = !strcmp(v, "inherit") ? HX_THRESH_INHERIT : (float)atof(v);
         } else if (!strcmp(argv[i], "--linear-phase") && i + 1 < argc) {
             int lp = hx_linear_phase_from_name(argv[++i]);
             if (lp < 0) { fprintf(stderr, "huruexciter: unknown linear-phase (on|off)\n"); return 2; }
