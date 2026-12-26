@@ -29,6 +29,30 @@ class ExcModel : public QObject
     Q_PROPERTY(double outputDb READ outputDb NOTIFY paramsChanged)
     Q_PROPERTY(double noise READ noise NOTIFY paramsChanged)
     Q_PROPERTY(int mainsHz READ mainsHz NOTIFY paramsChanged)
+    // model tuning exposed by the window's MODEL panel (band topology and
+    // per-band overrides; -1000 / 1000 sentinels are never surfaced: the
+    // *Inherit booleans say whether a band follows the shared drive/thresh)
+    Q_PROPERTY(int bands READ bands NOTIFY paramsChanged)
+    Q_PROPERTY(double splitHz READ splitHz NOTIFY paramsChanged)
+    Q_PROPERTY(double split2Hz READ split2Hz NOTIFY paramsChanged)
+    Q_PROPERTY(double midMix READ midMix NOTIFY paramsChanged)
+    Q_PROPERTY(double hiMix READ hiMix NOTIFY paramsChanged)
+    Q_PROPERTY(int stereo READ stereo NOTIFY paramsChanged)
+    Q_PROPERTY(int linearPhase READ linearPhase NOTIFY paramsChanged)
+    Q_PROPERTY(double driveDb READ driveDb NOTIFY paramsChanged)
+    Q_PROPERTY(double threshDb READ threshDb NOTIFY paramsChanged)
+    Q_PROPERTY(double loDrive READ loDrive NOTIFY paramsChanged)
+    Q_PROPERTY(bool loDriveInherit READ loDriveInherit NOTIFY paramsChanged)
+    Q_PROPERTY(double hiDrive READ hiDrive NOTIFY paramsChanged)
+    Q_PROPERTY(bool hiDriveInherit READ hiDriveInherit NOTIFY paramsChanged)
+    Q_PROPERTY(double midDrive READ midDrive NOTIFY paramsChanged)
+    Q_PROPERTY(bool midDriveInherit READ midDriveInherit NOTIFY paramsChanged)
+    Q_PROPERTY(double loThresh READ loThresh NOTIFY paramsChanged)
+    Q_PROPERTY(bool loThreshInherit READ loThreshInherit NOTIFY paramsChanged)
+    Q_PROPERTY(double hiThresh READ hiThresh NOTIFY paramsChanged)
+    Q_PROPERTY(bool hiThreshInherit READ hiThreshInherit NOTIFY paramsChanged)
+    Q_PROPERTY(double midThresh READ midThresh NOTIFY paramsChanged)
+    Q_PROPERTY(bool midThreshInherit READ midThreshInherit NOTIFY paramsChanged)
     Q_PROPERTY(QStringList presets READ presets NOTIFY presetsChanged)
     Q_PROPERTY(QString loadedPreset READ loadedPreset NOTIFY paramsChanged)
     Q_PROPERTY(bool canUndo READ canUndo NOTIFY historyChanged)
@@ -75,6 +99,27 @@ public:
     double outputDb() const { return m_p.output_db; }
     double noise() const { return m_p.noise; }
     int mainsHz() const { return m_p.mains_hz; }
+    int bands() const { return m_p.bands; }
+    double splitHz() const { return m_p.split_hz; }
+    double split2Hz() const { return m_p.split2_hz; }
+    double midMix() const { return m_p.mid_mix; }
+    double hiMix() const { return m_p.hi_mix; }
+    int stereo() const { return m_p.stereo; }
+    int linearPhase() const { return m_p.linear_phase; }
+    double driveDb() const { return m_p.drive_db; }
+    double threshDb() const { return m_p.thresh_db; }
+    double loDrive() const { return m_p.lo_drive == HX_DRIVE_INHERIT ? m_p.drive_db : m_p.lo_drive; }
+    bool loDriveInherit() const { return m_p.lo_drive == HX_DRIVE_INHERIT; }
+    double hiDrive() const { return m_p.hi_drive == HX_DRIVE_INHERIT ? m_p.drive_db : m_p.hi_drive; }
+    bool hiDriveInherit() const { return m_p.hi_drive == HX_DRIVE_INHERIT; }
+    double midDrive() const { return m_p.mid_drive == HX_DRIVE_INHERIT ? m_p.drive_db : m_p.mid_drive; }
+    bool midDriveInherit() const { return m_p.mid_drive == HX_DRIVE_INHERIT; }
+    double loThresh() const { return m_p.lo_thresh == HX_THRESH_INHERIT ? m_p.thresh_db : m_p.lo_thresh; }
+    bool loThreshInherit() const { return m_p.lo_thresh == HX_THRESH_INHERIT; }
+    double hiThresh() const { return m_p.hi_thresh == HX_THRESH_INHERIT ? m_p.thresh_db : m_p.hi_thresh; }
+    bool hiThreshInherit() const { return m_p.hi_thresh == HX_THRESH_INHERIT; }
+    double midThresh() const { return m_p.mid_thresh == HX_THRESH_INHERIT ? m_p.thresh_db : m_p.mid_thresh; }
+    bool midThreshInherit() const { return m_p.mid_thresh == HX_THRESH_INHERIT; }
     QStringList presets() const;
     QString loadedPreset() const { return m_loadedPreset; }
     bool canUndo() const { return !m_undo.empty(); }
@@ -130,6 +175,24 @@ public:
     Q_INVOKABLE void setOutputDb(double db);
     Q_INVOKABLE void setNoise(double noise);
     Q_INVOKABLE void setMainsHz(int hz);
+    Q_INVOKABLE void setBands(int bands);
+    Q_INVOKABLE void setSplitHz(double hz);
+    Q_INVOKABLE void setSplit2Hz(double hz);
+    Q_INVOKABLE void setMidMix(double mix);
+    Q_INVOKABLE void setHiMix(double mix);
+    Q_INVOKABLE void setStereo(int stereo);
+    Q_INVOKABLE void setLinearPhase(int on);
+    Q_INVOKABLE void setDriveDb(double db);
+    Q_INVOKABLE void setThreshDb(double db);
+    Q_INVOKABLE void setLoDrive(double db);
+    Q_INVOKABLE void setHiDrive(double db);
+    Q_INVOKABLE void setMidDrive(double db);
+    Q_INVOKABLE void setLoThresh(double db);
+    Q_INVOKABLE void setHiThresh(double db);
+    Q_INVOKABLE void setMidThresh(double db);
+    /* band: 0 = low, 1 = mid, 2 = high; back to following the shared value */
+    Q_INVOKABLE void resetBandDrive(int band);
+    Q_INVOKABLE void resetBandThresh(int band);
     Q_INVOKABLE void beginEdit();
     Q_INVOKABLE void endEdit();
     Q_INVOKABLE void undo();

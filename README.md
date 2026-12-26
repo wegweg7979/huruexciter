@@ -7,7 +7,8 @@ Exciter: a high-passed exciter path generates low-order odd and even
 harmonics above a threshold, adds the high-pass filter's phase shift and is
 blended with the dry signal. Pure C DSP core + CLI + LADSPA plugin + PipeWire
 chain + a Qt6/QML window shaped like the vintage stereo hardware face (two VU
-meters, MODE / METER / INPUT / AX MIX / OUTPUT, analog mains + noise), drawn
+meters, MODE / METER / INPUT / AX MIX / OUTPUT, analog mains + noise, plus a
+MODEL button opening the band-split / per-band tuning panel), drawn
 in the Omarchy theme used by the sibling plugins.
 
 This is a clean-room approximation of the circuit behaviour, not an Aphex or
@@ -477,9 +478,15 @@ defaults. Use it when the HPF's frequency-dependent phase shift would comb
 against the dry signal in a parallel sum and a constant 512-sample delay is
 acceptable (mastering-style parallel chains, phase-critical blends).
 
-### Model tuning (presets / CLI; fixed on the hardware face)
+### Model tuning (presets / CLI and the window's MODEL panel)
 
-The window exposes the hardware controls only. For sound design these
+The hardware face keeps the original controls; the window's `model ▾` button
+opens a tuning panel for the band topology and per-band settings — `bands`,
+`stereo`, `linear_phase`, `split`, `split2`, `hi_mix`, `mid_mix`, the shared
+`drive`/`thresh` and the per-band drive/threshold overrides (an override
+shows `inherit` until edited; double-click it to return to inheriting the
+shared value). The remaining model keys (`hp`, `bias`, `phase`,
+`oversample`, `bb`, `bb_freq`) are presets/CLI only. These
 optional preset keys are available (also saved and parsed):
 
 | Key | Range | Default | Meaning |
@@ -650,7 +657,8 @@ linear_phase = off
 Bundled presets: `vocal`, `air` (factory default balance), `presence`
 (MIX2 dip), `vintage` (MIX2 + noise + 50 Hz hum), `bass` (420 Hz low-harmonic
 synthesis for small speakers), `bass_bb` (Big Bottom at 100 Hz),
-`aux` (100 % wet AX).
+`aux` (100 % wet AX), `tri_band` (three-band split: low/mid/high mixes with a
+high-band drive override).
 
 CLI overrides start from the selected preset: `--mode`, `--meter`,
 `--input-db`, `--ax-mix`, `--output-db`, `--noise`, `--mains off|50|60`,
@@ -810,10 +818,15 @@ linear_phase and the
 per-band overrides incl. inherit, shared round-trip incl.
 stereo, the three-band fields, linear_phase and the per-band overrides,
 live engine with test noise and a WAV, chain/device dry-run, racked routing)
-and QML wiring tests (hardware face objects, clicking MODE/METER/MAINS,
-AX MIX dim in BP/AX, knob drag → shared file + single undo, demo VU meters
-binding to the selected meter source, device picker Binding refresh, racked
-pickers lock). It also writes `build/smoke.png`.
+the MODEL panel's model API (band topology, per-band overrides + inherit
+sentinel/reset, clamp + split2 ordering rules, undo/redo grouping and
+preset round-trip) and QML wiring tests (hardware face objects, clicking
+MODE/METER/MAINS, AX MIX dim in BP/AX, knob drag → shared file + single
+undo, MODEL panel: bands selector reveals split/split2 and enables the
+mid/high mix knobs, stereo/linear-phase selectors, split knob drag, per-band
+override drag + double-click reset to inherit, popup closes again, demo VU
+meters binding to the selected meter source, device picker Binding refresh,
+racked pickers lock). It also writes `build/smoke.png`.
 
 ## Notes / not doing yet
 
@@ -835,9 +848,11 @@ pickers lock). It also writes `build/smoke.png`.
   `mid_thresh`, `linear_phase`) apply
   instantly when changed (`bb` blends like AX MIX; `hi_mix`/`mid_mix` and
   the per-band drive/threshold overrides are topology tunings and apply
-  instantly too, like `drive`/`thresh`); only the five face controls (plus
-  meter selection) are exposed in the window, so Big Bottom, mid/side and
-  the band splits are set from presets/CLI.
+  instantly too, like `drive`/`thresh`); the window's MODEL panel exposes
+  `stereo`, `linear_phase`, `bands`/`split`/`split2`, `hi_mix`/`mid_mix`,
+  the shared `drive`/`thresh` and the per-band drive/threshold overrides.
+  `hp`, `bias`, `phase`, `oversample` and Big Bottom (`bb`/`bb_freq`) stay
+  presets/CLI.
 
 ## Layout
 

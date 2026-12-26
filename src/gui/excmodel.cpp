@@ -279,6 +279,180 @@ void ExcModel::setMainsHz(int hz)
     commit(!m_editing);
 }
 
+/* ---- model tuning (the window's MODEL panel) -----------------------------
+ * Same commit/undo/clear-loaded-preset pattern as the face controls; the
+ * clamp in commit() applies the ranges and the split2 ordering rule. */
+
+void ExcModel::setBands(int bands)
+{
+    if (bands < 1 || bands > 3) return;
+    if (m_p.bands == bands) return;
+    snap();
+    m_p.bands = bands;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setSplitHz(double hz)
+{
+    if (!std::isfinite(hz) || (float)hz == m_p.split_hz) return;
+    snap();
+    m_p.split_hz = (float)hz;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setSplit2Hz(double hz)
+{
+    if (!std::isfinite(hz) || (float)hz == m_p.split2_hz) return;
+    snap();
+    m_p.split2_hz = (float)hz;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setMidMix(double mix)
+{
+    if (!std::isfinite(mix) || (float)mix == m_p.mid_mix) return;
+    snap();
+    m_p.mid_mix = (float)mix;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setHiMix(double mix)
+{
+    if (!std::isfinite(mix) || (float)mix == m_p.hi_mix) return;
+    snap();
+    m_p.hi_mix = (float)mix;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setStereo(int stereo)
+{
+    if (stereo < 0 || stereo >= HX_STEREO_COUNT) return;
+    if (m_p.stereo == stereo) return;
+    snap();
+    m_p.stereo = stereo;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setLinearPhase(int on)
+{
+    if (on != 0 && on != 1) return;
+    if (m_p.linear_phase == on) return;
+    snap();
+    m_p.linear_phase = on;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setDriveDb(double db)
+{
+    if (!std::isfinite(db) || (float)db == m_p.drive_db) return;
+    snap();
+    m_p.drive_db = (float)db;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setThreshDb(double db)
+{
+    if (!std::isfinite(db) || (float)db == m_p.thresh_db) return;
+    snap();
+    m_p.thresh_db = (float)db;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setLoDrive(double db)
+{
+    if (!std::isfinite(db) || (float)db == m_p.lo_drive) return;
+    snap();
+    m_p.lo_drive = (float)db;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setHiDrive(double db)
+{
+    if (!std::isfinite(db) || (float)db == m_p.hi_drive) return;
+    snap();
+    m_p.hi_drive = (float)db;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setMidDrive(double db)
+{
+    if (!std::isfinite(db) || (float)db == m_p.mid_drive) return;
+    snap();
+    m_p.mid_drive = (float)db;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setLoThresh(double db)
+{
+    if (!std::isfinite(db) || (float)db == m_p.lo_thresh) return;
+    snap();
+    m_p.lo_thresh = (float)db;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setHiThresh(double db)
+{
+    if (!std::isfinite(db) || (float)db == m_p.hi_thresh) return;
+    snap();
+    m_p.hi_thresh = (float)db;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::setMidThresh(double db)
+{
+    if (!std::isfinite(db) || (float)db == m_p.mid_thresh) return;
+    snap();
+    m_p.mid_thresh = (float)db;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::resetBandDrive(int band)
+{
+    switch (band) {
+    case 0: if (m_p.lo_drive == HX_DRIVE_INHERIT) return; break;
+    case 1: if (m_p.mid_drive == HX_DRIVE_INHERIT) return; break;
+    case 2: if (m_p.hi_drive == HX_DRIVE_INHERIT) return; break;
+    default: return;
+    }
+    snap();
+    if (band == 0) m_p.lo_drive = HX_DRIVE_INHERIT;
+    else if (band == 1) m_p.mid_drive = HX_DRIVE_INHERIT;
+    else m_p.hi_drive = HX_DRIVE_INHERIT;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
+void ExcModel::resetBandThresh(int band)
+{
+    switch (band) {
+    case 0: if (m_p.lo_thresh == HX_THRESH_INHERIT) return; break;
+    case 1: if (m_p.mid_thresh == HX_THRESH_INHERIT) return; break;
+    case 2: if (m_p.hi_thresh == HX_THRESH_INHERIT) return; break;
+    default: return;
+    }
+    snap();
+    if (band == 0) m_p.lo_thresh = HX_THRESH_INHERIT;
+    else if (band == 1) m_p.mid_thresh = HX_THRESH_INHERIT;
+    else m_p.hi_thresh = HX_THRESH_INHERIT;
+    m_loadedPreset.clear();
+    commit(!m_editing);
+}
+
 void ExcModel::loadPreset(const QString &name)
 {
     char path[600];

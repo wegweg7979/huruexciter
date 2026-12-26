@@ -56,6 +56,7 @@ private slots:
     void knobsDriveModel();
     void knobWholeCellDrags();
     void selectorKnobDrags();
+    void modelPanelEditsModel();
     void footerStatusVisible();
     void demoMetersFollowSelection();
     void devicePickersFollowModel();
@@ -294,6 +295,106 @@ void QmlWiringTests::selectorKnobDrags()
     QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, tinyUp);
     QTest::qWait(120);
     QCOMPARE(exc.mode(), (int)HX_MODE_BP);
+}
+
+// The MODEL button opens the model-tuning popup; its selectors and knobs
+// drive the model (bands topology, stereo, linear-phase, crossovers, mixes,
+// per-band overrides with double-click undo to inherit).
+void QmlWiringTests::modelPanelEditsModel()
+{
+    QTemporaryDir tmp;
+    setEnv(tmp);
+    ExcModel exc;
+    exc.setRawPreset(factoryPreset());
+
+    Theme theme(QStringLiteral("/nonexistent"));
+    QQmlApplicationEngine engine;
+    engine.rootContext()->setContextProperty(QStringLiteral("theme"), &theme);
+    engine.rootContext()->setContextProperty(QStringLiteral("exc"), &exc);
+    engine.load(QUrl::fromLocalFile(QStringLiteral(HURUEXCITER_SOURCE_DIR "/src/gui/Main.qml")));
+    QVERIFY2(!engine.rootObjects().isEmpty(), "Main.qml failed to load");
+    auto *window = qobject_cast<QQuickWindow *>(engine.rootObjects().constFirst());
+    QVERIFY(window);
+    window->resize(1080, 760);
+    window->show();
+    QTest::qWait(300);
+
+    QQuickItem *root = window->contentItem();
+    QQuickItem *modelButton = findByName(root, QStringLiteral("modelButton"));
+    QVERIFY2(modelButton, "modelButton not found");
+
+    clickItem(window, modelButton);
+    QTest::qWait(150);
+    QQuickItem *bandsOpt2 = findByName(root, QStringLiteral("bandsSelectorOption2"));
+    QVERIFY2(bandsOpt2, "bandsSelectorOption2 not found in the model popup");
+    QQuickItem *splitKnob = findByName(root, QStringLiteral("splitKnob"));
+    QQuickItem *split2Knob = findByName(root, QStringLiteral("split2Knob"));
+    QQuickItem *midMixKnob = findByName(root, QStringLiteral("midMixKnob"));
+    QQuickItem *hiMixKnob = findByName(root, QStringLiteral("hiMixKnob"));
+    QVERIFY(splitKnob && split2Knob && midMixKnob && hiMixKnob);
+    // bands = 1: split hidden, the per-band mix knobs dimmed
+    QVERIFY(!splitKnob->isVisible());
+    QVERIFY(!hiMixKnob->property("enabledFlag").toBool());
+    QVERIFY(!midMixKnob->property("enabledFlag").toBool());
+
+    clickItem(window, bandsOpt2);
+    QTest::qWait(120);
+    QCOMPARE(exc.bands(), 3);
+    QVERIFY(splitKnob->isVisible());
+    QVERIFY(split2Knob->isVisible());
+    QVERIFY(hiMixKnob->property("enabledFlag").toBool());
+    QVERIFY(midMixKnob->property("enabledFlag").toBool());
+    HxPreset got;
+    QVERIFY(hx_shared_read_params(exc.shared(), &got));
+    QCOMPARE(got.bands, 3);
+
+    clickItem(window, findByName(root, QStringLiteral("linearSelectorOption1")));
+    QCOMPARE(exc.linearPhase(), 1);
+    clickItem(window, findByName(root, QStringLiteral("stereoSelectorOption1")));
+    QCOMPARE(exc.stereo(), (int)HX_STEREO_MS);
+
+    // drag split (whole cell: grab the label area) upward
+    {
+        const QPointF p = splitKnob->mapToScene(QPointF(splitKnob->width() / 2, 8));
+        const QPoint up((int)p.x(), (int)p.y() - 30);
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, p.toPoint());
+        QTest::qWait(40);
+        QTest::mouseMove(window, up);
+        QTest::qWait(80);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, up);
+        QTest::qWait(120);
+    }
+    QVERIFY2(exc.splitHz() > 2500.0,
+             qPrintable(QStringLiteral("split drag did not move splitHz: %1").arg(exc.splitHz())));
+
+    // per-band override knob: drag sets the override, double-click clears it
+    QQuickItem *hiDriveKnob = findByName(root, QStringLiteral("hiDriveKnob"));
+    QVERIFY2(hiDriveKnob, "hiDriveKnob not found");
+    {
+        const QPointF p = hiDriveKnob->mapToScene(QPointF(hiDriveKnob->width() / 2, 40));
+        const QPoint up((int)p.x(), (int)p.y() - 30);
+        QTest::mousePress(window, Qt::LeftButton, Qt::NoModifier, p.toPoint());
+        QTest::qWait(40);
+        QTest::mouseMove(window, up);
+        QTest::qWait(80);
+        QTest::mouseRelease(window, Qt::LeftButton, Qt::NoModifier, up);
+        QTest::qWait(120);
+    }
+    QVERIFY2(!exc.hiDriveInherit(),
+             qPrintable(QStringLiteral("hiDrive drag did not set an override (hi %1 shared %2)")
+                            .arg(exc.hiDrive()).arg(exc.driveDb())));
+    {
+        const QPointF p = hiDriveKnob->mapToScene(QPointF(hiDriveKnob->width() / 2, 40));
+        QTest::mouseDClick(window, Qt::LeftButton, Qt::NoModifier, p.toPoint());
+        QTest::qWait(150);
+    }
+    QVERIFY2(exc.hiDriveInherit(), "double-click did not reset hi drive to inherit");
+    QVERIFY(qAbs(exc.hiDrive() - exc.driveDb()) < 1e-3);
+
+    // toggling the button closes the popup again
+    clickItem(window, modelButton);
+    QTest::qWait(120);
+    QVERIFY(!bandsOpt2->isVisible());
 }
 
 void QmlWiringTests::footerStatusVisible()

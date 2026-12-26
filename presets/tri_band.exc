@@ -1,0 +1,26 @@
+# huruexciter - three-band exciter: low warmth, mid body, high air
+mode = mix1
+meter = out
+input = 0.00
+ax_mix = 6.00
+output = -2.00
+noise = 0.00
+mains = off
+hp = 700.0
+drive = 14.00
+bias = 0.350
+thresh = -40.0
+phase = 1250.0
+oversample = 4
+bands = 3
+split = 1800.0
+split2 = 5200.0
+hi_mix = 7.50
+mid_mix = 5.00
+lo_drive = inherit
+hi_drive = 18.00
+mid_drive = inherit
+lo_thresh = inherit
+hi_thresh = inherit
+mid_thresh = inherit
+linear_phase = off

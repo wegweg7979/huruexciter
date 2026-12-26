@@ -27,6 +27,7 @@ private slots:
     void editGrouping();
     void presetRoundTrip();
     void sharedRoundTrip();
+    void modelTuningControls();
     void engineTestSource();
     void playerArgsReadStdin();
     void playerExitReportsFailure();
@@ -364,6 +365,135 @@ void GuiTests::sharedRoundTrip()
     QVERIFY(qAbs(got.mid_thresh + 24.0f) < 1e-3);
     QVERIFY(qAbs(got.ax_mix - 5.5f) < 1e-3);
     QVERIFY(qAbs(got.noise - 3.0f) < 1e-3);
+}
+
+// The MODEL panel's model API: band topology, per-band overrides with the
+// inherit sentinel, the clamp rules and undo/redo/shared-state behaviour.
+void GuiTests::modelTuningControls()
+{
+    ExcModel exc;
+    exc.setRawPreset(factoryPreset(), QStringLiteral("vocal"));
+    QCOMPARE(exc.bands(), 1);
+    QVERIFY(qAbs(exc.splitHz() - 2500.0) < 1e-3);
+    QVERIFY(qAbs(exc.split2Hz() - 6000.0) < 1e-3);
+    QVERIFY(qAbs(exc.midMix() - 5.0) < 1e-3);
+    QVERIFY(qAbs(exc.hiMix() - 5.0) < 1e-3);
+    QCOMPARE(exc.stereo(), (int)HX_STEREO_LR);
+    QCOMPARE(exc.linearPhase(), 0);
+    QVERIFY(exc.loDriveInherit() && exc.hiDriveInherit() && exc.midDriveInherit());
+    QVERIFY(exc.loThreshInherit() && exc.hiThreshInherit() && exc.midThreshInherit());
+    QVERIFY(qAbs(exc.loDrive() - exc.driveDb()) < 1e-4);
+    QVERIFY(qAbs(exc.loThresh() - exc.threshDb()) < 1e-4);
+
+    // invalid values are ignored
+    exc.setBands(0); exc.setBands(4); exc.setStereo(2); exc.setLinearPhase(2);
+    QCOMPARE(exc.bands(), 1);
+    QCOMPARE(exc.stereo(), (int)HX_STEREO_LR);
+    QCOMPARE(exc.linearPhase(), 0);
+
+    exc.beginEdit();
+    exc.setBands(3);
+    exc.setSplitHz(3000.0);
+    exc.setSplit2Hz(7000.0);
+    exc.setMidMix(6.5);
+    exc.setHiMix(8.0);
+    exc.setStereo(HX_STEREO_MS);
+    exc.setLinearPhase(1);
+    exc.endEdit();
+    QCOMPARE(exc.bands(), 3);
+    QVERIFY(qAbs(exc.splitHz() - 3000.0) < 1e-3);
+    QVERIFY(qAbs(exc.split2Hz() - 7000.0) < 1e-3);
+    QVERIFY(qAbs(exc.midMix() - 6.5) < 1e-3);
+    QVERIFY(qAbs(exc.hiMix() - 8.0) < 1e-3);
+    QCOMPARE(exc.stereo(), (int)HX_STEREO_MS);
+    QCOMPARE(exc.linearPhase(), 1);
+    QVERIFY(exc.loadedPreset().isEmpty());
+
+    // shared mmap carries the new tuning to the plugin
+    HxPreset got;
+    QVERIFY(hx_shared_read_params(exc.shared(), &got));
+    QCOMPARE(got.bands, 3);
+    QVERIFY(qAbs(got.split_hz - 3000.0f) < 1e-3);
+    QVERIFY(qAbs(got.split2_hz - 7000.0f) < 1e-3);
+    QVERIFY(qAbs(got.mid_mix - 6.5f) < 1e-3);
+    QVERIFY(qAbs(got.hi_mix - 8.0f) < 1e-3);
+    QCOMPARE(got.linear_phase, 1);
+    QCOMPARE(got.stereo, (int)HX_STEREO_MS);
+
+    // the whole edit group is one undo step
+    exc.undo();
+    QCOMPARE(exc.bands(), 1);
+    QVERIFY(qAbs(exc.splitHz() - 2500.0) < 1e-3);
+    QCOMPARE(exc.linearPhase(), 0);
+    exc.redo();
+    QCOMPARE(exc.bands(), 3);
+    QVERIFY(qAbs(exc.split2Hz() - 7000.0) < 1e-3);
+
+    // split2 ordering rule: a mid/high crossover at or below the low/mid one
+    // is raised to min(10000, 2*split)
+    exc.setSplit2Hz(1000.0);
+    QVERIFY2(qAbs(exc.split2Hz() - 6000.0) < 1e-3,
+             qPrintable(QStringLiteral("split2 %1").arg(exc.split2Hz())));
+    exc.setSplitHz(8000.0);
+    QCOMPARE(exc.split2Hz(), 10000.0);
+
+    // per-band overrides follow the shared value until edited; editing sets
+    // the override, shared changes leave it alone, reset returns to inherit
+    exc.setDriveDb(15.0);
+    QVERIFY(exc.loDriveInherit());
+    QVERIFY(qAbs(exc.loDrive() - 15.0) < 1e-3);
+    exc.setLoDrive(21.0);
+    QVERIFY(!exc.loDriveInherit());
+    QVERIFY(qAbs(exc.loDrive() - 21.0) < 1e-3);
+    exc.setDriveDb(9.0);
+    QVERIFY(qAbs(exc.loDrive() - 21.0) < 1e-3); // override stays
+    QVERIFY(qAbs(exc.hiDrive() - 9.0) < 1e-3);  // inherited band follows
+    QVERIFY(exc.hiDriveInherit());
+    exc.resetBandDrive(0);
+    QVERIFY(exc.loDriveInherit());
+    QVERIFY(qAbs(exc.loDrive() - 9.0) < 1e-3);
+
+    exc.setMidThresh(-30.0);
+    QVERIFY(!exc.midThreshInherit());
+    QVERIFY(qAbs(exc.midThresh() + 30.0) < 1e-3);
+    exc.setThreshDb(-48.0);
+    QVERIFY(qAbs(exc.midThresh() + 30.0) < 1e-3);
+    QVERIFY(qAbs(exc.loThresh() + 48.0) < 1e-3);
+    exc.resetBandThresh(1);
+    QVERIFY(exc.midThreshInherit());
+    QVERIFY(qAbs(exc.midThresh() + 48.0) < 1e-3);
+    // resetting an already-inherited band is a no-op (no extra undo step)
+    const bool hadUndo = exc.canUndo();
+    exc.resetBandThresh(1);
+    QCOMPARE(exc.canUndo(), hadUndo);
+
+    // clamps: drive 0..30, thresh -60..0, mixes 0..10, split 500..10000
+    exc.setLoDrive(99.0);
+    exc.setHiThresh(10.0);
+    exc.setMidMix(-3.0);
+    exc.setHiMix(99.0);
+    exc.setSplitHz(10.0);
+    QVERIFY(qAbs(exc.loDrive() - 30.0) < 1e-3);
+    QVERIFY(qAbs(exc.hiThresh() - 0.0) < 1e-3);
+    QVERIFY(qAbs(exc.midMix() - 0.0) < 1e-3);
+    QVERIFY(qAbs(exc.hiMix() - 10.0) < 1e-3);
+    QVERIFY(qAbs(exc.splitHz() - 500.0) < 1e-3);
+    QVERIFY2(exc.split2Hz() >= exc.splitHz(),
+             qPrintable(QStringLiteral("split2 %1 < split %2")
+                            .arg(exc.split2Hz()).arg(exc.splitHz())));
+
+    // saves/loads through the preset file with the sentinel intact
+    const QString path = m_tmp->path() + "/model_roundtrip.exc";
+    HxPreset raw = exc.rawPreset();
+    QVERIFY(hx_preset_save_file(path.toLocal8Bit().constData(), &raw) == 0);
+    HxPreset back;
+    char err[256] = "";
+    QVERIFY2(hx_preset_parse_file(path.toLocal8Bit().constData(), &back, err, sizeof(err)) == 0, err);
+    QCOMPARE(back.bands, raw.bands);
+    QVERIFY(qAbs(back.lo_drive - raw.lo_drive) < 1e-3);
+    QCOMPARE(back.hi_thresh, raw.hi_thresh);
+    QCOMPARE(back.mid_thresh, raw.mid_thresh);
+    QCOMPARE(back.mid_drive, raw.mid_drive);
 }
 
 void GuiTests::engineTestSource()

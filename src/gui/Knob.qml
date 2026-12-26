@@ -19,10 +19,14 @@ Item {
     property int dialSize: 62
     property real step: 0
     property string caption: ""
+    /* optional readout override (e.g. "inherit" for a per-band override that
+     * follows the shared value); empty shows the numeric value */
+    property string valueText: ""
 
     signal edited(real value)
     signal editStarted()
     signal editEnded()
+    signal resetRequested()
 
     implicitWidth: Math.max(108, dialSize + 40)
     implicitHeight: (label !== "" ? 16 : 0) + dialSize + 22 + (caption !== "" ? 16 : 0)
@@ -129,9 +133,11 @@ Item {
         anchors.horizontalCenter: parent.horizontalCenter
         y: (knob.label !== "" ? 16 : 0) + knob.dialSize + 2
         width: parent.width
-        text: ((knob.logScale && knob.to >= 1000 && knob.value >= 1000)
+        text: knob.valueText !== ""
+              ? knob.valueText
+              : (((knob.logScale && knob.to >= 1000 && knob.value >= 1000)
                ? (knob.value / 1000).toFixed(2) + " k"
-               : knob.value.toFixed(knob.decimals)) + (knob.unit !== "" ? " " + knob.unit : "")
+               : knob.value.toFixed(knob.decimals)) + (knob.unit !== "" ? " " + knob.unit : ""))
         horizontalAlignment: Text.AlignHCenter
         font.family: "monospace"
         font.pixelSize: knob.dialSize > 80 ? 13 : 11
@@ -186,6 +192,9 @@ Item {
         }
         onReleased: finishEdit()
         onCanceled: finishEdit()
+        onDoubleClicked: {
+            if (knob.enabledFlag && knob.editable) knob.resetRequested()
+        }
         onWheel: function(wheel) {
             if (wheel.angleDelta.y === 0) return
             wheel.accepted = true
