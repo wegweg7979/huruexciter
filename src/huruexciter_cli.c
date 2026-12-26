@@ -44,6 +44,7 @@ static void usage(FILE *out)
         "  --bands N           exciter sub-bands: 1 (default) or 2 (band-split)\n"
         "  --split HZ          two-band crossover frequency (500..10000, default 2500)\n"
         "  --hi-mix N          high-band harmonic amount, bands=2 (0..10, default 5)\n"
+        "  --linear-phase on|off  zero-phase FIR exciter HPF (default off)\n"
         "  --rate HZ           sample rate for --raw / decode (1000..768000, default 48000)\n"
         "  --raw               raw f32le stereo on stdin -> stdout\n"
         "  --emit-conf         print the PipeWire filter-chain config block\n"
@@ -398,6 +399,10 @@ int main(int argc, char *argv[])
             p.split_hz = (float)atof(argv[++i]);
         } else if (!strcmp(argv[i], "--hi-mix") && i + 1 < argc) {
             p.hi_mix = (float)atof(argv[++i]);
+        } else if (!strcmp(argv[i], "--linear-phase") && i + 1 < argc) {
+            int lp = hx_linear_phase_from_name(argv[++i]);
+            if (lp < 0) { fprintf(stderr, "huruexciter: unknown linear-phase (on|off)\n"); return 2; }
+            p.linear_phase = lp;
         } else if (!strcmp(argv[i], "--rate") && i + 1 < argc) {
             const char *rv = argv[++i];
             char *end = NULL;

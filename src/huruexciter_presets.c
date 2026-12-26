@@ -69,6 +69,19 @@ int hx_stereo_from_name(const char *name)
     return -1;
 }
 
+const char *hx_linear_phase_name(int linear_phase)
+{
+    return linear_phase ? "on" : "off";
+}
+
+int hx_linear_phase_from_name(const char *name)
+{
+    if (!name) return -1;
+    if (!strcmp(name, "on")) return 1;
+    if (!strcmp(name, "off")) return 0;
+    return -1;
+}
+
 void hx_preset_default(HxPreset *p)
 {
     memset(p, 0, sizeof(*p));
@@ -91,6 +104,7 @@ void hx_preset_default(HxPreset *p)
     p->bands = 1;
     p->split_hz = 2500.0f;
     p->hi_mix = 5.0f;
+    p->linear_phase = 0;
 }
 
 void hx_preset_clamp(HxPreset *p)
@@ -117,6 +131,7 @@ void hx_preset_clamp(HxPreset *p)
     if (p->bands != 1 && p->bands != 2) p->bands = 1;
     p->split_hz = clampf(p->split_hz, 500.0f, 10000.0f);
     p->hi_mix = clampf(p->hi_mix, 0.0f, 10.0f);
+    if (p->linear_phase != 0 && p->linear_phase != 1) p->linear_phase = 0;
 }
 
 static char *trim(char *s)
@@ -211,6 +226,9 @@ int hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn)
             p->split_hz = (float)atof(val);
         } else if (!strcmp(key, "hi_mix")) {
             p->hi_mix = (float)atof(val);
+        } else if (!strcmp(key, "linear_phase")) {
+            /* like stereo, anything that is not "on" clamps to off */
+            p->linear_phase = !strcmp(val, "on") ? 1 : 0;
         } else {
             if (err) snprintf(err, errn, "%s:%d: unknown key '%s'", path, lineno, key);
             fclose(f);
@@ -269,6 +287,7 @@ int hx_preset_save_file(const char *path, const HxPreset *p)
     fprintf(f, "bands = %d\n", p->bands);
     fprintf(f, "split = %.1f\n", (double)p->split_hz);
     fprintf(f, "hi_mix = %.2f\n", (double)p->hi_mix);
+    fprintf(f, "linear_phase = %s\n", hx_linear_phase_name(p->linear_phase));
     return fclose(f) == 0 ? 0 : -1;
 }
 
@@ -313,5 +332,8 @@ void hx_preset_print(const HxPreset *p, void (*out)(const char *line, void *ud),
     snprintf(line, sizeof(line), "split = %.1f", (double)p->split_hz);
     out(line, ud);
     snprintf(line, sizeof(line), "hi_mix = %.2f", (double)p->hi_mix);
+    out(line, ud);
+    snprintf(line, sizeof(line), "linear_phase = %s",
+             hx_linear_phase_name(p->linear_phase));
     out(line, ud);
 }

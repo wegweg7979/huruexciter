@@ -13,7 +13,11 @@
  * passthrough, and the stereo preset key), and the two-band mode (LR4
  * split at 2500 Hz on a 1 kHz + 4 kHz two-tone probe: per-band harmonic
  * separation in dB, linear hi_mix scaling, per-band gating, AX ignoring
- * both mixes, extreme-setting bounds, chunk invariance, preset keys).
+ * both mixes, extreme-setting bounds, chunk invariance, preset keys), and
+ * the linear-phase FIR high-pass (magnitude vs the Butterworth target over
+ * 20 Hz..18 kHz by engine tone probes and the coefficient DTFT, zero group
+ * delay vs the minimum-phase biquad, the +HX_FIR_D dry-delay/latency growth,
+ * dry/wet alignment, bands/stereo/chunk/extreme coexistence, preset keys).
  */
 #include "huruexciter_dsp.h"
 
@@ -21,6 +25,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -203,6 +208,106 @@ static void collect_line(const char *line, void *ud)
     (void)ud;
     g_print_len += (size_t)snprintf(g_print_buf + g_print_len,
                                     sizeof(g_print_buf) - g_print_len, "%s\n", line);
+}
+
+/* ---- linear-phase FIR helpers ---- */
+
+/* 2nd-order Butterworth high-pass magnitude (analog form, as designed). */
+static double lp_target_mag(double f, double fc)
+{
+    double r = f / fc;
+    return r * r / sqrt(1.0 + r * r * r * r);
+}
+
+/* The wet DC blocker (in the AX probe path after the FIR) at FS. */
+static double dc_block_mag(double f)
+{
+    double R = 1.0 - 2.0 * M_PI * 20.0 / FS;
+    double w = 2.0 * M_PI * f / FS;
+    return 2.0 * fabs(sin(w / 2.0)) / sqrt(1.0 + R * R - 2.0 * R * cos(w));
+}
+
+static double dc_block_phase(double f)
+{
+    double R = 1.0 - 2.0 * M_PI * 20.0 / FS;
+    double w = 2.0 * M_PI * f / FS;
+    double nre = 1.0 - cos(w), nim = sin(w);
+    double dre = 1.0 - R * cos(w), dim = R * sin(w);
+    return atan2(nim, nre) - atan2(dim, dre);
+}
+
+static double wrap_pi(double a)
+{
+    while (a > M_PI) a -= 2.0 * M_PI;
+    while (a <= -M_PI) a += 2.0 * M_PI;
+    return a;
+}
+
+/* Magnitude of the designed FIR (state coefficients) at f. */
+static double fir_mag(const HxState *st, double f)
+{
+    double w = 2.0 * M_PI * f / FS;
+    double re = 0.0, im = 0.0;
+    for (int m = -HX_FIR_D; m <= HX_FIR_D; ++m) {
+        double c = st->fir_coef[HX_FIR_D + m];
+        re += c * cos(w * m);
+        im -= c * sin(w * m);
+    }
+    return hypot(re, im);
+}
+
+/* Group delay of the designed FIR relative to its centre (HX_FIR_D):
+ * -d(arg Hc)/dw for the centred response Hc(w) = sum c[m] e^{-jwm}. */
+static double fir_group_delay_centered(const HxState *st, double f)
+{
+    double w = 2.0 * M_PI * f / FS;
+    double re = 0.0, im = 0.0, dre = 0.0, dim = 0.0;
+    for (int m = -HX_FIR_D; m <= HX_FIR_D; ++m) {
+        double c = st->fir_coef[HX_FIR_D + m];
+        double co = cos(w * m), si = sin(w * m);
+        re += c * co;
+        im -= c * si;
+        dre += c * (-(double)m * si);
+        dim += c * (-(double)m * co);
+    }
+    double phiprime = (dim * re - dre * im) / (re * re + im * im + 1e-30);
+    return -phiprime;
+}
+
+/* Phase of a biquad (from its coefficients) at f. */
+static double bq_phase_at(const HxBqC *c, double f)
+{
+    double w = 2.0 * M_PI * f / FS;
+    double c1 = cos(w), s1 = sin(w), c2 = cos(2 * w), s2 = sin(2 * w);
+    double nre = c->b0 + c->b1 * c1 + c->b2 * c2;
+    double nim = -(c->b1 * s1 + c->b2 * s2);
+    double dre = 1.0 + c->a1 * c1 + c->a2 * c2;
+    double dim = -(c->a1 * s1 + c->a2 * s2);
+    return atan2(nim, nre) - atan2(dim, dre);
+}
+
+/* Total phase lag of a settled sine through the engine (AX probe), from a
+ * quadrature measurement against the global input phase. */
+static double lp_tone_phase(const HxPreset *p, double freq, double amp)
+{
+    HxState st;
+    hx_init(&st, FS, 2);
+    hx_apply(&st, p);
+    int settle = 24000, n = 48000, total = settle + n;
+    float *buf = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+    fill_sine(buf, total, freq, amp, 0.0);
+    for (int pos = 0; pos < total; pos += 512) {
+        int m = total - pos; if (m > 512) m = 512;
+        hx_process(&st, buf + 2 * pos, m);
+    }
+    double sc = 0.0, ss = 0.0;
+    for (int i = 0; i < n; ++i) {
+        double ph = 2.0 * M_PI * freq * (double)(settle + i) / FS;
+        sc += buf[2 * (settle + i)] * cos(ph);
+        ss += buf[2 * (settle + i)] * sin(ph);
+    }
+    free(buf);
+    return atan2(sc, ss); /* A sin(ph + Phi): sc ~ sin Phi, ss ~ cos Phi */
 }
 
 int main(void)
@@ -1211,6 +1316,428 @@ int main(void)
             remove(pa); remove(pb);
         }
         free(r_b1); free(r_both); free(r_lo); free(r_hi); free(r_hi5);
+    }
+
+    /* ---- linear-phase (zero-phase FIR) exciter high-pass ----
+     * Probe: AX mode, oversample 1x, thresh 0 dBFS with a 0.002-peak input
+     * (the gate stays shut, g = 0), so the wet path is just the FIR band
+     * delay plus the DC blocker (whose magnitude/phase are divided out
+     * analytically below). Magnitude is checked two ways: engine sine
+     * probes at 0.1/0.5/1/2/4 x fc, and the designed coefficients' DTFT
+     * densely over 20 Hz..18 kHz (the coefficient DTFT avoids the float32
+     * cancellation that measuring a -99 dB component at 20 Hz for a 6 kHz
+     * corner through an impulse would hit). Phase/group delay come from
+     * the coefficient DTFT plus an engine tone-phase measurement. */
+    {
+        HxPreset lpbase = base;
+        lpbase.mode = HX_MODE_AX;
+        lpbase.linear_phase = 1;
+        lpbase.thresh_db = 0.0f;
+        lpbase.oversample = 1;
+        lpbase.noise = 0.0f;
+        lpbase.mains_hz = 0;
+        lpbase.bb = 0.0f;
+        lpbase.input_db = 0.0f;
+        lpbase.output_db = 0.0f;
+        lpbase.stereo = HX_STEREO_LR;
+        lpbase.bands = 1;
+
+        const double fcs[3] = {200.0, 1000.0, 6000.0};
+        const double gmult[5] = {0.1, 0.5, 1.0, 2.0, 4.0};
+        for (int ci = 0; ci < 3; ++ci) {
+            const double fc = fcs[ci];
+            HxPreset p = lpbase;
+            p.hp_hz = (float)fc;
+            HxState st;
+            hx_init(&st, FS, 2);
+            hx_apply(&st, &p);
+
+            double maxerr = 0.0, ferr = 0.0;
+            for (int i = 0; i < 800; ++i) {
+                double f = 20.0 * pow(18000.0 / 20.0, (double)i / 799.0);
+                double e = fabs(20.0 * log10(fir_mag(&st, f) /
+                                              lp_target_mag(f, fc)));
+                if (e > maxerr) { maxerr = e; ferr = f; }
+            }
+            CHECK(maxerr <= 1.0,
+                  "linear-phase magnitude matches |HP2| (fc %.0f: max "
+                  "%.3f dB @ %.0f Hz over 20 Hz..18 kHz, coefficient DTFT)",
+                  fc, maxerr, ferr);
+
+            double atfc_db = 20.0 * log10(fir_mag(&st, fc) /
+                                          lp_target_mag(fc, fc));
+            CHECK(fabs(atfc_db) < 0.1,
+                  "linear-phase -3 dB corner at fc %.0f (%.3f dB from the "
+                  "Butterworth -3.01 dB, mag %.3f dB)",
+                  fc, atfc_db, 20.0 * log10(fir_mag(&st, fc)));
+
+            double sym = 0.0;
+            for (int m = 0; m <= HX_FIR_D; ++m) {
+                double d = fabs(st.fir_coef[HX_FIR_D - m] -
+                                st.fir_coef[HX_FIR_D + m]);
+                if (d > sym) sym = d;
+            }
+            CHECK(sym < 1e-12,
+                  "linear-phase impulse response is symmetric around D=%d "
+                  "(fc %.0f: max |c[D-m]-c[D+m]| %.2e)",
+                  HX_FIR_D, fc, sym);
+
+            double tmin = 1e18, tmax = -1e18;
+            int nt = 0;
+            const double dmult[8] = {0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 10.0};
+            for (int j = 0; j < 8; ++j) {
+                double f = fc * dmult[j];
+                if (f >= 18000.0) continue;
+                double tau = fir_group_delay_centered(&st, f);
+                if (tau < tmin) tmin = tau;
+                if (tau > tmax) tmax = tau;
+                nt++;
+            }
+            CHECK(nt >= 3 && (tmax - tmin) <= 1.0,
+                  "linear-phase group delay is constant (fc %.0f: centred "
+                  "variation %.2e samples over %d probes 0.1fc..10fc)",
+                  fc, tmax - tmin, nt);
+
+            /* engine sine probes through the AX linear path */
+            double terr = 0.0;
+            for (int j = 0; j < 5; ++j) {
+                double f = fc * gmult[j];
+                if (f >= 18000.0) continue;
+                double got = measure_gain_db(&p, f, 0.002, f < 100.0 ? 1.0 : 0.3,
+                                             f < 100.0 ? 1.0 : 0.5);
+                double want = 20.0 * log10(lp_target_mag(f, fc) *
+                                           dc_block_mag(f));
+                double e = fabs(got - want);
+                if (e > terr) terr = e;
+            }
+            CHECK(terr <= 1.0,
+                  "linear-phase AX tone probes match |HP2| (fc %.0f: max "
+                  "%.3f dB vs target incl. DC blocker at 0.1..4 x fc)", fc, terr);
+        }
+
+        /* contrast: the minimum-phase biquad's group delay varies, and the
+         * engine tone phase at 2*fc (fc = 1000) is zero-phase (after the
+         * FIR delay and DC-blocker phase) on vs a clear lead off */
+        {
+            HxPreset off = lpbase;
+            off.linear_phase = 0;
+            off.hp_hz = 1000.0f;
+            HxState st;
+            hx_init(&st, FS, 2);
+            hx_apply(&st, &off);
+            double tmin = 1e18, tmax = -1e18;
+            const double dmult[8] = {0.1, 0.25, 0.5, 1.0, 2.0, 4.0, 8.0, 10.0};
+            for (int j = 0; j < 8; ++j) {
+                double f = 1000.0 * dmult[j];
+                double dphi = wrap_pi(bq_phase_at(&st.hpf_c, f + 0.5) -
+                                      bq_phase_at(&st.hpf_c, f - 0.5));
+                double tau = -dphi / (2.0 * M_PI * 1.0 / FS);
+                if (tau < tmin) tmin = tau;
+                if (tau > tmax) tmax = tau;
+            }
+            double ph2k = wrap_pi(bq_phase_at(&st.hpf_c, 2000.0));
+
+            HxPreset pon = off, poff = off;
+            pon.linear_phase = 1;
+            double f = 2000.0;
+            double w = 2.0 * M_PI * f / FS;
+            double oncorr = wrap_pi(lp_tone_phase(&pon, f, 0.002) +
+                                    w * HX_FIR_D - dc_block_phase(f));
+            double offcorr = wrap_pi(lp_tone_phase(&poff, f, 0.002) -
+                                     dc_block_phase(f));
+            CHECK((tmax - tmin) > 5.0 && fabs(oncorr) < 0.05 && offcorr > 0.3,
+                  "linear-phase zero phase vs min-phase (biquad group-delay "
+                  "variation %.2f samples at fc 1000; tone phase at 2 kHz: "
+                  "on %+.4f rad, off %+.4f rad -- the biquad lead at 2fc is "
+                  "%.4f rad / %.1f deg, on-off diff %+.4f rad)",
+                  tmax - tmin, oncorr, offcorr, ph2k, ph2k * 180.0 / M_PI,
+                  wrap_pi(oncorr - offcorr));
+        }
+
+        /* latency: the dry alignment delay grows by exactly HX_FIR_D, the
+         * band alignment does not, and the impulse centroid through the
+         * dry path lands at oversampler + D */
+        {
+            HxPreset po = lpbase, pn = lpbase;
+            po.mode = pn.mode = HX_MODE_MIX1;
+            po.ax_mix = pn.ax_mix = 0.0f;
+            po.oversample = pn.oversample = 4;
+            pn.linear_phase = 1; po.linear_phase = 0;
+            HxState so, sn;
+            hx_init(&so, FS, 2); hx_apply(&so, &po);
+            hx_init(&sn, FS, 2); hx_apply(&sn, &pn);
+            int grow = sn.dry_lat_i - so.dry_lat_i;
+            CHECK(grow == HX_FIR_D && sn.lat_i == so.lat_i &&
+                  fabs(hx_total_latency(4, 1) - hx_total_latency(4, 0) -
+                       (double)HX_FIR_D) < 1e-9,
+                  "linear-phase latency growth is exactly D=%d (dry delay "
+                  "%d -> %d samples, band delay %d unchanged, total %.1f -> "
+                  "%.1f frames at 4x)",
+                  HX_FIR_D, so.dry_lat_i, sn.dry_lat_i, so.lat_i,
+                  hx_total_latency(4, 0), hx_total_latency(4, 1));
+
+            int total = 4096;
+            float *buf = (float *)calloc((size_t)total * 2, sizeof(float));
+            buf[0] = buf[1] = 1.0f;
+            hx_process(&sn, buf, total);
+            double e = 0.0, moment = 0.0;
+            for (int i = 0; i < total; ++i) {
+                double v = buf[2 * i];
+                e += v * v;
+                moment += v * v * i;
+            }
+            double centroid = e > 0 ? moment / e : -1;
+            CHECK(fabs(centroid - hx_total_latency(4, 1)) < 0.6,
+                  "linear-phase dry-path latency centroid %.2f, expected "
+                  "%.2f (54.5 oversampler + %d FIR)",
+                  centroid, hx_total_latency(4, 1), HX_FIR_D);
+            free(buf);
+
+            int rates[3] = {44100, 48000, 96000};
+            int ok = 1;
+            double ms[3];
+            for (int i = 0; i < 3; ++i) {
+                HxState sr;
+                hx_init(&sr, rates[i], 2);
+                hx_apply(&sr, &pn);
+                ms[i] = hx_total_latency(4, 1) * 1000.0 / rates[i];
+                if (sr.dry_lat_i != HX_FIR_D + 54) ok = 0;
+            }
+            CHECK(ok,
+                  "linear-phase total latency 566.5 frames at 4x = %.2f ms "
+                  "@44.1k / %.2f ms @48k / %.2f ms @96k (dry delay grows "
+                  "by %d at every rate)",
+                  ms[0], ms[1], ms[2], HX_FIR_D);
+        }
+
+        /* dry/wet alignment: MIX1 at AX MIX 10, gate shut, 4 kHz -- dry and
+         * wet in phase sum to ~+6 dB; a D-sample misalignment would comb */
+        {
+            HxPreset p = lpbase;
+            p.mode = HX_MODE_MIX1;
+            p.ax_mix = 10.0f;
+            p.hp_hz = 800.0f;
+            double got = measure_gain_db(&p, 4000.0, 0.002, 0.3, 0.5);
+            double want = 20.0 * log10(1.0 + lp_target_mag(4000.0, 800.0) *
+                                       dc_block_mag(4000.0));
+            CHECK(fabs(got - want) < 0.25,
+                  "linear-phase dry/wet alignment (MIX1 AX MIX 10, 4 kHz: "
+                  "%+.2f dB vs %+.2f dB expected for in-phase dry+wet)",
+                  got, want);
+        }
+
+        /* coexistence: two-band split of the linear-phase band, mid/side,
+         * silence hiss/hum, extreme settings, chunk invariance */
+        {
+            HxPreset tb = lpbase;
+            tb.mode = HX_MODE_MIX1;
+            tb.ax_mix = 10.0f;
+            tb.bands = 2;
+            tb.split_hz = 2500.0f;
+            tb.hi_mix = 10.0f;
+            tb.drive_db = 18.0f;
+            tb.thresh_db = -42.0f;
+            tb.oversample = 4;
+            const int total = 48000;
+            float *rb = render_two(&tb, 0.10, 0.10, total, 0);
+            double a3 = two_amp(rb, 3000.0), b8 = two_amp(rb, 8000.0);
+            CHECK(a3 > 0.002 && b8 > 0.002,
+                  "linear-phase two-band split excites both bands (A3 %.4f, "
+                  "B8 %.4f with bands=2, drive 18 dB)", a3, b8);
+            free(rb);
+
+            HxPreset l1 = lpbase, l2 = lpbase;
+            l2.bands = 2;
+            l2.split_hz = 2500.0f;
+            double lg1 = measure_gain_db(&l1, 4000.0, 0.002, 0.3, 0.5);
+            double lg2 = measure_gain_db(&l2, 4000.0, 0.002, 0.3, 0.5);
+            double lg1k = measure_gain_db(&l2, 1000.0, 0.002, 0.5, 0.5);
+            double want4 = 20.0 * log10(lp_target_mag(4000.0, 800.0) *
+                                        dc_block_mag(4000.0));
+            CHECK(fabs(lg2 - lg1) < 0.25 && fabs(lg2 - want4) < 1.0 &&
+                  fabs(lg1k) < 3.0,
+                  "linear-phase two-band LR4 sum is an allpass on the FIR "
+                  "band (AX 4 kHz: bands=2 %+.2f dB vs bands=1 %+.2f dB, "
+                  "target %+.2f dB; 1 kHz %+.2f dB)", lg2, lg1, want4, lg1k);
+
+            HxPreset pms = tb;
+            pms.ax_mix = 7.0f;
+            pms.drive_db = 14.0f;
+            pms.stereo = HX_STEREO_MS;
+            float *rm = render_two(&pms, 0.10, 0.10, total, 0);
+            int mdiff = 0;
+            for (int i = 0; i < total; ++i) if (rm[2 * i] != rm[2 * i + 1]) ++mdiff;
+            CHECK(mdiff == 0,
+                  "linear-phase mid/side keeps a mono input exactly mono "
+                  "(%d differing L/R samples)", mdiff);
+            free(rm);
+
+            HxPreset ph = lpbase;
+            ph.mode = HX_MODE_MIX1;
+            ph.noise = 10.0f;
+            ph.mains_hz = 50;
+            HxPreset phoff = ph;
+            phoff.linear_phase = 0;
+            float *sa = (float *)calloc((size_t)4800 * 2, sizeof(float));
+            float *sb = (float *)calloc((size_t)4800 * 2, sizeof(float));
+            HxState ha, hb;
+            hx_init(&ha, FS, 2); hx_apply(&ha, &ph);
+            hx_init(&hb, FS, 2); hx_apply(&hb, &phoff);
+            hx_process(&ha, sa, 4800);
+            hx_process(&hb, sb, 4800);
+            CHECK(memcmp(sa, sb, sizeof(float) * 2 * 4800) == 0,
+                  "linear-phase leaves silence hiss+hum bit-identical");
+            free(sa); free(sb);
+
+            int bad = 0;
+            double peak = 0.0;
+            int modes[4] = {HX_MODE_BP, HX_MODE_MIX1, HX_MODE_MIX2, HX_MODE_AX};
+            for (int k = 0; k < 4; ++k) {
+                HxPreset ex = tb;
+                ex.mode = modes[k];
+                ex.stereo = HX_STEREO_MS;
+                ex.drive_db = 36.0f;
+                ex.bias = 0.8f;
+                ex.input_db = 18.0f;
+                ex.output_db = 18.0f;
+                ex.noise = 10.0f;
+                ex.mains_hz = 60;
+                ex.bb = 10.0f;
+                float *eb = render_two(&ex, 0.10, 0.10, total, 0);
+                for (int i = 0; i < 2 * total; ++i) {
+                    if (!isfinite(eb[i])) ++bad;
+                    if (fabs(eb[i]) > peak) peak = fabs(eb[i]);
+                }
+                free(eb);
+            }
+            CHECK(bad == 0 && peak < 100.0,
+                  "linear-phase extreme (drive 36->30 dB clamped, in/out "
+                  "+18 dB, MS, bands=2, all modes) stays finite and "
+                  "bounded (peak %.1f, bad %d)", peak, bad);
+
+            HxPreset pc = lpbase;
+            pc.mode = HX_MODE_MIX1;
+            pc.ax_mix = 10.0f;
+            pc.thresh_db = -42.0f;
+            pc.oversample = 4;
+            float *ref = render_two(&pc, 0.10, 0.10, total, 0);
+            float *c512 = render_two(&pc, 0.10, 0.10, total, 512);
+            float *c7 = render_two(&pc, 0.10, 0.10, total, 7);
+            int d512 = 0, d7 = 0;
+            for (int i = 0; i < 2 * total; ++i) {
+                if (ref[i] != c512[i]) ++d512;
+                if (ref[i] != c7[i]) ++d7;
+            }
+            CHECK(d512 == 0 && d7 == 0,
+                  "linear-phase chunk-size invariance (512/7-frame chunks "
+                  "vs whole buffer: %d/%d differing samples)", d512, d7);
+            free(ref); free(c512); free(c7);
+        }
+
+        /* realtime factor of the full engine with the FIR on (4x, the
+         * default oversampling): 2 s of audio timed with clock() */
+        {
+            HxPreset p = lpbase;
+            p.mode = HX_MODE_MIX1;
+            p.ax_mix = 10.0f;
+            p.thresh_db = -42.0f;
+            p.oversample = 4;
+            p.hp_hz = 800.0f;
+            HxState st;
+            hx_init(&st, FS, 2);
+            hx_apply(&st, &p);
+            const int n = FS * 2;
+            float *buf = (float *)malloc(sizeof(float) * 2 * (size_t)n);
+            for (int i = 0; i < n; ++i) {
+                double v = 0.10 * sin(2.0 * M_PI * 1000.0 * i / FS) +
+                           0.10 * sin(2.0 * M_PI * 4000.0 * i / FS);
+                buf[2 * i] = buf[2 * i + 1] = (float)v;
+            }
+            clock_t t0 = clock();
+            for (int pos = 0; pos < n; pos += 512) {
+                int m = n - pos; if (m > 512) m = 512;
+                hx_process(&st, buf + 2 * pos, m);
+            }
+            double cpu = (double)(clock() - t0) / (double)CLOCKS_PER_SEC;
+            double rtf = 2.0 / (cpu + 1e-30);
+            CHECK(rtf > 10.0,
+                  "linear-phase realtime factor %.1fx (2 s of audio in "
+                  "%.3f s CPU, MIX1 4x with the 1025-tap FIR per channel)",
+                  rtf, cpu);
+            free(buf);
+        }
+
+        /* preset keys: clamps, round-trip incl. print, old/unknown files */
+        {
+            HxPreset c = lpbase;
+            c.linear_phase = 99;
+            hx_preset_clamp(&c);
+            int v99 = c.linear_phase;
+            c.linear_phase = 1;
+            hx_preset_clamp(&c);
+            int v1 = c.linear_phase;
+            c.linear_phase = -1;
+            hx_preset_clamp(&c);
+            CHECK(v99 == 0 && v1 == 1 && c.linear_phase == 0,
+                  "linear-phase preset clamp (99 -> %d, 1 -> %d, -1 -> %d)",
+                  v99, v1, c.linear_phase);
+
+            const char *path = "exc_harness_lp_rt.exc";
+            CHECK(hx_preset_save_file(path, &lpbase) == 0,
+                  "linear-phase preset saves");
+            HxPreset got;
+            char err[256] = "";
+            int rc = hx_preset_parse_file(path, &got, err, sizeof(err));
+            CHECK(rc == 0 && got.linear_phase == 1,
+                  "linear-phase preset round-trip (linear_phase %d)",
+                  got.linear_phase);
+            remove(path);
+
+            g_print_buf[0] = 0; g_print_len = 0;
+            hx_preset_print(&lpbase, collect_line, NULL);
+            CHECK(strstr(g_print_buf, "linear_phase = on\n") != NULL,
+                  "linear_phase key prints (linear_phase = on)");
+
+            const char *pa = "exc_harness_lp_old.exc", *pb = "exc_harness_lp_bad.exc";
+            const char *head =
+                "mode = mix1\nmeter = out\ninput = 0.00\nax_mix = 10.00\n"
+                "output = 0.00\nnoise = 0.00\nmains = off\nhp = 800.0\n"
+                "drive = 18.00\nbias = 0.350\nthresh = -42.0\nphase = 1250.0\n"
+                "oversample = 4\n";
+            FILE *fa = fopen(pa, "w"), *fb = fopen(pb, "w");
+            CHECK(fa && fb, "linear-phase old/unknown preset files written");
+            if (fa && fb) {
+                fputs(head, fa);
+                fputs(head, fb);
+                fputs("linear_phase = banana\n", fb);
+            }
+            if (fa) fclose(fa);
+            if (fb) fclose(fb);
+            HxPreset qa, qb;
+            err[0] = 0;
+            int ra = hx_preset_parse_file(pa, &qa, err, sizeof(err));
+            int rb = hx_preset_parse_file(pb, &qb, err, sizeof(err));
+            CHECK(ra == 0 && qa.linear_phase == 0 && rb == 0 &&
+                  qb.linear_phase == 0,
+                  "linear-phase old preset loads off and an unknown value "
+                  "clamps to off (%d/%d)", qa.linear_phase, qb.linear_phase);
+            float *ro = render_two(&qa, 0.10, 0.10, 48000, 0);
+            HxPreset p1;
+            hx_preset_default(&p1);
+            p1.mode = HX_MODE_MIX1;
+            p1.ax_mix = 10.0f;
+            p1.output_db = 0.0f;
+            p1.drive_db = 18.0f;
+            p1.oversample = 4;
+            float *r1 = render_two(&p1, 0.10, 0.10, 48000, 0);
+            int odiff = 0;
+            for (int i = 0; i < 2 * 48000; ++i) if (ro[i] != r1[i]) ++odiff;
+            CHECK(odiff == 0,
+                  "linear-phase old preset renders exactly as off "
+                  "(%d differing samples)", odiff);
+            free(ro); free(r1);
+            remove(pa); remove(pb);
+        }
     }
 
     printf("\n%d checks, %d failures\n", checks, failures);

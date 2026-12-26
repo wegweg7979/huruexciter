@@ -389,6 +389,85 @@ int main(void)
         free(buf);
     }
 
+    /* live linear_phase (off <-> on) switch is a topology change like
+     * mode: it applies instantly on the next control block via
+     * hx_apply_rt, the dry alignment delay grows by HX_FIR_D, and the
+     * output stays finite and settles. The band signal's phase step at
+     * the switch is a short transient (measured as the max sample jump
+     * in the switch segment vs the steady-state jump); both filter
+     * states track the input throughout, so nothing re-fills. */
+    {
+        HxPreset base = p;
+        base.linear_phase = 0;
+        HxState st;
+        hx_init(&st, FS, 2);
+        hx_apply(&st, &base);
+        const int warm = 8192, settle = 9600, back = 9600;
+        int total = warm + settle + back;
+        float *buf = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+        fill_two(buf, warm);
+        for (int pos = 0; pos < warm; pos += 128) {
+            int m = warm - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        float steady = 0.0f;
+        for (int i = warm - 512; i < warm; ++i) {
+            float d = fabsf(buf[2 * i] - buf[2 * i - 2]);
+            if (d > steady) steady = d;
+        }
+        double before_db = rms_db(buf + 2 * (warm - 4096), 4096);
+
+        HxPreset target = base;
+        target.linear_phase = 1;
+        hx_apply_rt(&st, &target);
+        fill_two(buf + 2 * warm, settle);
+        hx_process(&st, buf + 2 * warm, 64); /* one control block */
+        int instant_on = (st.cur.linear_phase == 1);
+        int dry_grew = (st.dry_lat_i == 54 + HX_FIR_D);
+        for (int pos = warm + 64; pos < warm + settle; pos += 128) {
+            int m = warm + settle - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        int bad = 0;
+        float maxjump = 0.0f;
+        for (int i = warm; i < warm + settle; ++i) {
+            if (!isfinite(buf[2 * i]) || !isfinite(buf[2 * i + 1])) ++bad;
+            float d = fabsf(buf[2 * i] - buf[2 * i - 2]);
+            if (d > maxjump) maxjump = d;
+        }
+        double on_db = rms_db(buf + 2 * (warm + settle - 4096), 4096);
+        CHECK(instant_on && dry_grew && bad == 0,
+              "live linear_phase off -> on applies instantly (cur %d after "
+              "one block, %d non-finite; max jump %.4f vs %.4f steady -- "
+              "the phase-step transient; settled %.2f dBFS vs %.2f warm-up)",
+              st.cur.linear_phase, bad, maxjump, steady, on_db, before_db);
+
+        target.linear_phase = 0;
+        hx_apply_rt(&st, &target);
+        fill_two(buf + 2 * (warm + settle), back);
+        hx_process(&st, buf + 2 * (warm + settle), 64);
+        int instant_off = (st.cur.linear_phase == 0);
+        for (int pos = warm + settle + 64; pos < total; pos += 128) {
+            int m = total - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        bad = 0;
+        maxjump = 0.0f;
+        for (int i = warm + settle; i < total; ++i) {
+            if (!isfinite(buf[2 * i]) || !isfinite(buf[2 * i + 1])) ++bad;
+            float d = fabsf(buf[2 * i] - buf[2 * i - 2]);
+            if (d > maxjump) maxjump = d;
+        }
+        double back_db = rms_db(buf + 2 * (total - 4096), 4096);
+        CHECK(instant_off && bad == 0 && isfinite(back_db) &&
+              fabs(back_db - before_db) < 6.0,
+              "live linear_phase on -> off applies instantly and settles "
+              "(cur %d, %d non-finite; max jump %.4f; settled %.2f dBFS "
+              "vs %.2f dBFS warm-up)",
+              st.cur.linear_phase, bad, maxjump, back_db, before_db);
+        free(buf);
+    }
+
     printf("\n%d checks, %d failures\n", checks, failures);
     return failures ? 1 : 0;
 }

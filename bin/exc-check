@@ -23,7 +23,8 @@ echo "== CLI overrides show up in print-config"
 ./huruexciter --print-config --preset vintage --mode ax --ax-mix 3.5 \
     --input-db -2 --output-db 1.5 --noise 4 --mains 60 --hp 900 \
     --drive 15 --bias 0.5 --thresh -38 --phase 1100 --oversample 2 \
-    --stereo ms --bb 7.5 --bb-freq 140 --bands 2 --split 3000 --hi-mix 7.5 > "$tmp/ov.txt"
+    --stereo ms --bb 7.5 --bb-freq 140 --bands 2 --split 3000 --hi-mix 7.5 \
+    --linear-phase on > "$tmp/ov.txt"
 grep -q '^mode = ax$' "$tmp/ov.txt" \
     && grep -q '^ax_mix = 3.50$' "$tmp/ov.txt" \
     && grep -q '^input = -2.00$' "$tmp/ov.txt" \
@@ -42,6 +43,7 @@ grep -q '^mode = ax$' "$tmp/ov.txt" \
     && grep -q '^bands = 2$' "$tmp/ov.txt" \
     && grep -q '^split = 3000.0$' "$tmp/ov.txt" \
     && grep -q '^hi_mix = 7.50$' "$tmp/ov.txt" \
+    && grep -q '^linear_phase = on$' "$tmp/ov.txt" \
     || { echo "FAIL: overrides missing from print-config:"; cat "$tmp/ov.txt"; exit 1; }
 echo "ok  all CLI overrides appear in print-config"
 
@@ -201,6 +203,56 @@ print(f"ok  CLI two-band: A3 {a3_b:.4f} (bands=1 {a3_b1:.4f}), B8 {b8_b:.4f} "
 assert a3_b > 0.002 and b8_b > 0.002 and a3_b < a3_b1 * 0.5 and b8_b > b8_b1 * 1.2
 assert sep_b8 < -20.0 and sep_a3 < -20.0
 assert db(amp(lo, 3000), a3_b) > -3.0 and db(amp(hi, 8000), b8_b) > -3.0
+PY
+
+echo "== CLI raw: linear-phase FIR HPF (AX at fc, zero phase after the FIR delay)"
+python3 - "$tmp" <<'PY'
+import math, sys, array
+tmp = sys.argv[1]
+fs, n = 48000, 48000
+x = [0.002 * math.sin(2 * math.pi * 1000 * i / fs) for i in range(n)]
+st = array.array('f', [0.0] * (2 * n))
+st[0::2] = array.array('f', x); st[1::2] = array.array('f', x)
+open(tmp + '/inlp.raw', 'wb').write(st.tobytes())
+PY
+lp_common="--raw --rate 48000 --mode ax --thresh 0 --oversample 1 --hp 1000 \
+--input-db 0 --output-db 0 --noise 0 --bb 0"
+# shellcheck disable=SC2086
+./huruexciter $lp_common --linear-phase on < "$tmp/inlp.raw" > "$tmp/lp_on.raw"
+# shellcheck disable=SC2086
+./huruexciter $lp_common --linear-phase off < "$tmp/inlp.raw" > "$tmp/lp_off.raw"
+python3 - "$tmp" <<'PY'
+import sys, array, math
+tmp = sys.argv[1]
+def load(p):
+    a = array.array('f'); a.frombytes(open(p, 'rb').read()); return a[0::2]
+def amp_phase(sig, f, start=24000, n=24000):
+    # phase against the global input phase (settle is whole cycles at 1 kHz)
+    sc = t = 0.0
+    for i in range(start, start + n):
+        ph = 2 * math.pi * f * i / 48000
+        sc += sig[i] * math.cos(ph); t += sig[i] * math.sin(ph)
+    return 2 * math.hypot(sc, t) / n, math.atan2(sc, t)
+on, off = load(tmp + '/lp_on.raw'), load(tmp + '/lp_off.raw')
+diff = sum(1 for a, b in zip(on, off) if a != b)
+assert all(math.isfinite(v) for v in on), "linear-phase raw output not finite"
+R = 1 - 2 * math.pi * 20 / 48000
+w = 2 * math.pi * 1000 / 48000
+dc_mag = 2 * abs(math.sin(w / 2)) / math.sqrt(1 + R * R - 2 * R * math.cos(w))
+dc_ph = math.atan2(math.sin(w), 1 - math.cos(w)) - math.atan2(R * math.sin(w), 1 - R * math.cos(w))
+want_db = 20 * math.log10(0.70710678 * dc_mag)
+a_on, ph_on = amp_phase(on, 1000)
+a_off, _ = amp_phase(off, 1000)
+got_db = 20 * math.log10(a_on / 0.002)
+def wrap(a):
+    while a > math.pi: a -= 2 * math.pi
+    while a <= -math.pi: a += 2 * math.pi
+    return a
+corr_on = wrap(ph_on + w * 512 - dc_ph)
+print(f"ok  CLI linear-phase: AX 1 kHz at fc=1000 {got_db:+.2f} dB (target {want_db:+.2f} dB), "
+      f"corrected phase {corr_on:+.4f} rad, {diff} differing samples vs off")
+assert diff > 0 and abs(got_db - want_db) < 0.5 and abs(corr_on) < 0.05
+assert abs(20 * math.log10(a_off / 0.002) - want_db) < 1.0
 PY
 
 echo "== ffmpeg round-trip: wav in -> wav out"

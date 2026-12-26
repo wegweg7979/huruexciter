@@ -139,6 +139,17 @@ void GuiTests::defaultsAndClamping()
     QCOMPARE(exc.rawPreset().bands, 2);
     QCOMPARE(exc.rawPreset().split_hz, 500.0f);
     QCOMPARE(exc.rawPreset().hi_mix, 10.0f);
+
+    /* linear-phase is preset/CLI tuning (no face control): the model keeps
+     * it, the default is off, and the clamp sends anything but 1 to off */
+    QCOMPARE(exc.rawPreset().linear_phase, 0);
+    HxPreset badLp = factoryPreset();
+    badLp.linear_phase = 99;
+    exc.setRawPreset(badLp);
+    QCOMPARE(exc.rawPreset().linear_phase, 0);
+    badLp.linear_phase = 1;
+    exc.setRawPreset(badLp);
+    QCOMPARE(exc.rawPreset().linear_phase, 1);
 }
 
 void GuiTests::undoRedo()
@@ -200,6 +211,7 @@ void GuiTests::presetRoundTrip()
     p.bands = 2;
     p.split_hz = 3200.0f;
     p.hi_mix = 7.5f;
+    p.linear_phase = 1;
     p.meter = HX_METER_AX;
     exc.setRawPreset(p);
 
@@ -227,6 +239,7 @@ void GuiTests::presetRoundTrip()
     QCOMPARE(got.bands, 2);
     QVERIFY(qAbs(got.split_hz - 3200.0f) < 1e-2);
     QVERIFY(qAbs(got.hi_mix - 7.5f) < 1e-3);
+    QCOMPARE(got.linear_phase, 1);
 }
 
 void GuiTests::sharedRoundTrip()
@@ -241,6 +254,7 @@ void GuiTests::sharedRoundTrip()
     p.bands = 2;
     p.split_hz = 1800.0f;
     p.hi_mix = 3.25f;
+    p.linear_phase = 1;
     exc.setRawPreset(p);
     exc.setAxMix(5.5);
     HxShared *sh = exc.shared();
@@ -253,6 +267,7 @@ void GuiTests::sharedRoundTrip()
     QCOMPARE(got.bands, 2);
     QVERIFY(qAbs(got.split_hz - 1800.0f) < 1e-3);
     QVERIFY(qAbs(got.hi_mix - 3.25f) < 1e-3);
+    QCOMPARE(got.linear_phase, 1);
     QVERIFY(qAbs(got.ax_mix - 5.5f) < 1e-3);
     QVERIFY(qAbs(got.noise - 3.0f) < 1e-3);
 }

@@ -2,7 +2,9 @@
  *
  * Signal path per channel:
  *   in * input gain
- *     -> HPF (2nd-order Butterworth, hp_hz)                  = band h
+ *     -> HPF (2nd-order Butterworth, hp_hz; with linear_phase
+ *        on, a zero-phase FIR of the same magnitude, delay
+ *        HX_FIR_D)                                            = band h
  *     -> peak envelope -> threshold gate (12 dB window)
  *     -> asymmetric tanh harmonic creator (drive/bias), oversampled 1/2/4x
  *     -> blend linear h <-> nonlinear f by the gate
@@ -37,6 +39,14 @@
  *   AX:   out = wet_lo + wet_hi            (both mixes ignored)
  *   BP:   unchanged (dry-only coloration path)
  * bands = 1 reduces every formula to the path above exactly.
+ *
+ * Linear-phase mode (linear_phase = on): the HPF is a symmetric FIR
+ * (frequency-sampled Butterworth magnitude, Kaiser tapered, N = HX_FIR_N)
+ * whose group delay HX_FIR_D replaces the biquad's phase lead with a pure
+ * delay; the dry alignment delay grows by HX_FIR_D (the linear band keeps
+ * only the oversampler alignment), so dry and wet stay aligned and the
+ * total latency grows by HX_FIR_D. Everything downstream of the HPF is
+ * unchanged, including the MIX2 allpass design. Off is bit-identical.
  */
 #include "huruexciter_dsp.h"
 
@@ -194,16 +204,17 @@ static inline float bq_tick(const HxBqC *c, HxBqS *s, float x)
 /* Delay line matching the oversampler's group delay. Integer latencies take
  * the exact sample; fractional ones (4x = 54.5 frames) use an 8-tap Lanczos
  * interpolator so the dry band is not rolled off in the top octave. */
-static inline float delay_tick(HxDelay *d, float x, const HxState *s)
+static inline float delay_tick(HxDelay *d, float x, int lat_i, int lat_span,
+                               const float *lat_w)
 {
-    d->v[d->pos & 127] = x;
+    d->v[d->pos & (HX_DELAY_N - 1)] = x;
     int pos = d->pos;
     d->pos++;
-    int base = pos - s->lat_i;
-    if (s->lat_span == 1) return d->v[base & 127];
+    int base = pos - lat_i;
+    if (lat_span == 1) return d->v[base & (HX_DELAY_N - 1)];
     float y = 0.0f;
-    for (int k = 0; k < s->lat_span; ++k)
-        y += s->lat_w[k] * d->v[(base - 4 + k) & 127];
+    for (int k = 0; k < lat_span; ++k)
+        y += lat_w[k] * d->v[(base - 4 + k) & (HX_DELAY_N - 1)];
     return y;
 }
 
@@ -214,15 +225,15 @@ static double sinc_d(double x)
     return sin(px) / px;
 }
 
-static void prepare_delay(HxState *s)
+static void prepare_one_latency(double lat, int *lat_i, int *lat_span,
+                                float *lat_w)
 {
-    double lat = s->dry_lat;
     int i = (int)floor(lat);
     double f = lat - (double)i;
-    s->lat_i = i;
+    *lat_i = i;
     if (f < 1e-9) {
-        s->lat_span = 1;
-        s->lat_w[0] = 1.0f;
+        *lat_span = 1;
+        lat_w[0] = 1.0f;
         return;
     }
     double w[8], sum = 0.0;
@@ -231,8 +242,19 @@ static void prepare_delay(HxState *s)
         w[k] = sinc_d(t) * sinc_d(t / 4.0);
         sum += w[k];
     }
-    s->lat_span = 8;
-    for (int k = 0; k < 8; ++k) s->lat_w[k] = (float)(w[k] / (sum + 1e-30));
+    *lat_span = 8;
+    for (int k = 0; k < 8; ++k) lat_w[k] = (float)(w[k] / (sum + 1e-30));
+}
+
+static void prepare_delay(HxState *s)
+{
+    /* the linear band (h_dl/h_dl2) aligns to the oversampler latency only:
+     * with linear_phase on the FIR output already carries its HX_FIR_D
+     * delay, and the oversampled shaper adds the oversampler latency on
+     * top of that. The dry path additionally waits out the FIR delay. */
+    prepare_one_latency(s->dry_lat, &s->lat_i, &s->lat_span, s->lat_w);
+    double dry = s->dry_lat + (s->cur.linear_phase ? (double)HX_FIR_D : 0.0);
+    prepare_one_latency(dry, &s->dry_lat_i, &s->dry_lat_span, s->dry_lat_w);
 }
 
 /* Asymmetric waveshaper, derivative at h=0 normalized to 1. */
@@ -281,6 +303,72 @@ double hx_os_latency(int os)
         lat += 2.0 * d / (double)(1 << i);
     }
     return lat;
+}
+
+double hx_total_latency(int os, int linear_phase)
+{
+    return hx_os_latency(os) + (linear_phase ? (double)HX_FIR_D : 0.0);
+}
+
+/* ---- linear-phase FIR high-pass -------------------------------------------
+ * Zero-phase FIR with the 2nd-order Butterworth high-pass magnitude
+ * |HP2(f)| = (f/fc)^2 / sqrt(1 + (f/fc)^4) at fc = hp_hz, by frequency
+ * sampling: the symmetric coefficients are the inverse DFT of the target
+ * magnitude sampled at the HX_FIR_N DFT bins,
+ *   g[m] = (1/N) * (H[0] + 2 * sum_{k=1..D} H[k] cos(2*pi*k*m/N)),
+ * tapered by a Kaiser window. The taper is deliberately mild (beta 0.5):
+ * the target is already a smooth, analytic magnitude whose ideal impulse
+ * response decays exponentially, so a conventional beta ~5-9 window mostly
+ * smears the corner (at N = 1025 a beta of 5 leaves >10 dB of error at
+ * 20 Hz for a 200 Hz corner, against <0.6 dB at beta 0.5; measured in
+ * tools/exc_harness.c). Designed into fir_coef at parameter change; the
+ * audio path only reads it. */
+#define HX_FIR_KAISER_BETA 0.5
+
+static double bessel_i0(double x)
+{
+    double sum = 1.0, term = 1.0, x24 = x * x * 0.25;
+    for (int k = 1; k <= 32; ++k) {
+        term *= x24 / ((double)k * (double)k);
+        sum += term;
+        if (term < 1e-15 * sum) break;
+    }
+    return sum;
+}
+
+static void design_fir_lp(HxState *s, const HxPreset *p)
+{
+    enum { N = HX_FIR_N, D = HX_FIR_D };
+    const double fc = (double)p->hp_hz;
+    const double beta = HX_FIR_KAISER_BETA;
+    const double i0b = bessel_i0(beta);
+    double H[D + 1];
+    for (int k = 0; k <= D; ++k) {
+        double r = ((double)k * (double)s->fs / (double)N) / fc;
+        double r2 = r * r;
+        H[k] = r2 / sqrt(1.0 + r2 * r2);
+    }
+    for (int m = 0; m <= D; ++m) {
+        const double th = 2.0 * M_PI * (double)m / (double)N;
+        const double cr = cos(th), ci = sin(th);
+        double zr = 1.0, zi = 0.0, sum = H[0];
+        for (int k = 1; k <= D; ++k) {
+            double nzr = zr * cr - zi * ci;
+            double nzi = zr * ci + zi * cr;
+            zr = nzr;
+            zi = nzi;
+            if ((k & 63) == 0) { /* re-phase the recurrence periodically */
+                zr = cos((double)k * th);
+                zi = sin((double)k * th);
+            }
+            sum += 2.0 * H[k] * zr;
+        }
+        double r = (double)m / (double)D;
+        double w = bessel_i0(beta * sqrt(1.0 - r * r)) / i0b;
+        float g = (float)((sum / (double)N) * w);
+        s->fir_coef[D + m] = g;
+        s->fir_coef[D - m] = g;
+    }
 }
 
 /* Phase (radians) of a biquad at z = e^{jw}. */
@@ -335,6 +423,10 @@ static void design_filters(HxState *s, const HxPreset *p)
      * bands = 2 */
     bq_lp(&s->xo_lp_c, (double)p->split_hz, 0.7071067811865476, s->fs);
     bq_hp(&s->xo_hp_c, (double)p->split_hz, 0.7071067811865476, s->fs);
+    /* the linear-phase FIR coefficients (used only when linear_phase is on;
+     * the MIX2 allpass above stays designed against the biquad HPF, exactly
+     * as before, so everything downstream of the HPF is unchanged) */
+    design_fir_lp(s, p);
 }
 
 static void reset_os_state(HxState *s)
@@ -428,6 +520,7 @@ static void control_update(HxState *s)
     const HxPreset *c = &s->cur;
     int topo = t->mode != c->mode || t->mains_hz != c->mains_hz ||
                t->oversample != c->oversample || t->stereo != c->stereo ||
+               t->linear_phase != c->linear_phase ||
                t->hp_hz != c->hp_hz || t->phase_hz != c->phase_hz ||
                t->bb_freq != c->bb_freq ||
                t->drive_db != c->drive_db || t->bias != c->bias ||
@@ -489,6 +582,57 @@ static inline float dc_block(double *x1, double *y1, float x, float R)
     *x1 = x;
     *y1 = y;
     return y;
+}
+
+/* One sample of the symmetric linear-phase FIR (direct convolution over
+ * the circular input history, exploiting the coefficient symmetry). */
+static inline float fir_tick(HxCh *cs, const HxState *s, float x)
+{
+    cs->fir_hist[cs->fir_pos & (HX_FIR_HIST - 1)] = x;
+    int center = cs->fir_pos - HX_FIR_D;
+    cs->fir_pos++;
+    const float *hist = cs->fir_hist;
+    const float *coef = s->fir_coef;
+    /* four partial sums (fixed order, so chunk-invariant) to break the
+     * single-accumulator dependency chain on the 512 symmetric pairs */
+    float a0 = coef[HX_FIR_D] * hist[center & (HX_FIR_HIST - 1)];
+    float a1 = 0.0f, a2 = 0.0f, a3 = 0.0f;
+    int m = 1;
+    for (; m + 3 <= HX_FIR_D; m += 4) {
+        a0 += coef[HX_FIR_D - m] *
+              (hist[(center - m) & (HX_FIR_HIST - 1)] +
+               hist[(center + m) & (HX_FIR_HIST - 1)]);
+        a1 += coef[HX_FIR_D - m - 1] *
+              (hist[(center - m - 1) & (HX_FIR_HIST - 1)] +
+               hist[(center + m + 1) & (HX_FIR_HIST - 1)]);
+        a2 += coef[HX_FIR_D - m - 2] *
+              (hist[(center - m - 2) & (HX_FIR_HIST - 1)] +
+               hist[(center + m + 2) & (HX_FIR_HIST - 1)]);
+        a3 += coef[HX_FIR_D - m - 3] *
+              (hist[(center - m - 3) & (HX_FIR_HIST - 1)] +
+               hist[(center + m + 3) & (HX_FIR_HIST - 1)]);
+    }
+    for (; m <= HX_FIR_D; ++m) {
+        a0 += coef[HX_FIR_D - m] *
+              (hist[(center - m) & (HX_FIR_HIST - 1)] +
+               hist[(center + m) & (HX_FIR_HIST - 1)]);
+    }
+    return (a0 + a1) + (a2 + a3);
+}
+
+/* The exciter band filter: the 2nd-order Butterworth biquad, or (with
+ * linear_phase on) the zero-phase FIR of the same magnitude. Both filter
+ * states advance every sample either way (the FIR history is just stored
+ * while the biquad runs, the biquad ticked while the FIR runs), so a live
+ * linear_phase switch starts from settled state on both sides; the only
+ * transient is the band signal's own phase/magnitude step. */
+static inline float exciter_band(HxState *s, HxCh *cs, float x)
+{
+    float h_min = bq_tick(&s->hpf_c, &cs->hpf, x);
+    if (s->cur.linear_phase) return fir_tick(cs, s, x);
+    cs->fir_hist[cs->fir_pos & (HX_FIR_HIST - 1)] = x;
+    cs->fir_pos++;
+    return h_min;
 }
 
 static void process_chunk(HxState *s, float *buf, int frames,
@@ -560,7 +704,7 @@ static void process_chunk(HxState *s, float *buf, int frames,
                  * runs once, on the mode-weighted sum, before the MIX2
                  * allpass (BP tracks the unweighted sum, as the AX path
                  * does, so its state stays settled when the mode flips). */
-                float h = bq_tick(&s->hpf_c, &cs->hpf, x);
+                float h = exciter_band(s, cs, x);
                 float hbnd[2];
                 hbnd[0] = bq_tick(&s->xo_lp_c, &cs->xo_lp[0], h);
                 hbnd[0] = bq_tick(&s->xo_lp_c, &cs->xo_lp[1], hbnd[0]);
@@ -577,7 +721,8 @@ static void process_chunk(HxState *s, float *buf, int frames,
                     gb = gb * gb * (3.0f - 2.0f * gb);
                     float fb = shape_os(cs->up2[b], cs->dn2[b], hbnd[b],
                                         stages, drive, tanh_bias, denom);
-                    float hb_d = delay_tick(&cs->h_dl2[b], hbnd[b], s);
+                    float hb_d = delay_tick(&cs->h_dl2[b], hbnd[b],
+                                            s->lat_i, s->lat_span, s->lat_w);
                     wet_b[b] = hb_d + gb * (fb - hb_d);
                 }
                 float wlo, whi;
@@ -591,7 +736,7 @@ static void process_chunk(HxState *s, float *buf, int frames,
                 wet_ap = bq_tick(&s->ap_c, &cs->ap, wet);
             } else {
                 /* exciter band + envelope/gate */
-                float h = bq_tick(&s->hpf_c, &cs->hpf, x);
+                float h = exciter_band(s, cs, x);
                 float a = fabsf(h);
                 cs->gate_env = a > cs->gate_env ? a + env_att * (cs->gate_env - a)
                                                 : a + env_rel * (cs->gate_env - a);
@@ -602,14 +747,18 @@ static void process_chunk(HxState *s, float *buf, int frames,
                 /* nonlinear harmonic creator (oversampled, latency L) and its
                  * linear band reference delayed by the same L */
                 float f = shape_os(cs->up, cs->dn, h, stages, drive, tanh_bias, denom);
-                float h_d = delay_tick(&cs->h_dl, h, s);
+                float h_d = delay_tick(&cs->h_dl, h,
+                                       s->lat_i, s->lat_span, s->lat_w);
                 wet = h_d + g * (f - h_d);
                 wet = dc_block(&cs->dc_x1, &cs->dc_y1, wet, dc_R);
                 wet_ap = bq_tick(&s->ap_c, &cs->ap, wet);
             }
 
-            /* dry path, aligned to the oversampler */
-            float dry_d = delay_tick(&cs->dry_dl, x, s);
+            /* dry path, aligned to the oversampler (+ FIR delay when
+             * linear_phase is on, so dry and wet stay sample-aligned) */
+            float dry_d = delay_tick(&cs->dry_dl, x,
+                                     s->dry_lat_i, s->dry_lat_span,
+                                     s->dry_lat_w);
 
             /* Big Bottom sidechain: tapped from the delay-aligned dry
              * signal so it sums in phase with the main path. The filter

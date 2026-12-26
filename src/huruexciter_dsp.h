@@ -27,6 +27,13 @@
  * amount (the low band uses ax_mix, the high band hi_mix). bands = 1 (the
  * default) is the single-band path above, bit-identical.
  *
+ * Linear-phase mode (`linear_phase = on`, preset/CLI tuning): the 2nd-order
+ * Butterworth high-pass is replaced by a zero-phase (linear-phase) FIR with
+ * the same magnitude response and a fixed delay of HX_FIR_D samples; the dry
+ * path's alignment delay grows by that D so dry and wet stay aligned, and
+ * the total latency grows by D. linear_phase = off (the default) is the
+ * minimum-phase biquad above, bit-identical.
+ *
  * Stereo mode (`stereo`, preset/CLI tuning, not on the hardware face):
  * LR (default) runs the path above per L/R channel. MS transforms each
  * frame to M = (L+R)/2, S = (L-R)/2, runs the whole exciter path
@@ -92,7 +99,15 @@ typedef struct {
     int bands;           /* exciter sub-bands: 1 (default) or 2 */
     float split_hz;      /* two-band crossover frequency (500..10000 Hz) */
     float hi_mix;        /* high-band harmonic amount (0..10, bands=2 only) */
+    int linear_phase;    /* 0 = minimum-phase HPF (default), 1 = zero-phase FIR HPF */
 } HxPreset;
+
+/* Linear-phase exciter high-pass: a fixed odd-length symmetric FIR with the
+ * 2nd-order Butterworth magnitude at hp_hz (frequency-sampled, Kaiser
+ * tapered). Its group delay is HX_FIR_D samples at any sample rate. */
+#define HX_FIR_N 1025
+#define HX_FIR_D ((HX_FIR_N - 1) / 2)
+#define HX_FIR_HIST 2048 /* power of two > HX_FIR_N (circular input history) */
 
 /* ---- biquads ------------------------------------------------------------ */
 
@@ -107,8 +122,12 @@ typedef struct {
     int pos;
 } HxHb;
 
+/* Delay line for the fractional (Lanczos) alignment delays. Sized to hold
+ * the longest alignment: the linear-phase FIR delay HX_FIR_D plus the
+ * oversampler latency (the dry path in linear-phase mode). */
+#define HX_DELAY_N 1024
 typedef struct {
-    float v[128];
+    float v[HX_DELAY_N];
     int pos;
 } HxDelay;
 
@@ -123,8 +142,10 @@ typedef struct {
     double bp_dc_x1, bp_dc_y1; /* BP coloration DC blocker */
     double gate_env;           /* peak envelope of the high-passed band */
     HxHb up[3], dn[3];         /* oversampled shaper */
-    HxDelay dry_dl;            /* dry delay line aligned to oversampler */
-    HxDelay h_dl;              /* linear band delay line */
+    float fir_hist[HX_FIR_HIST]; /* linear-phase FIR input history */
+    int fir_pos;
+    HxDelay dry_dl;            /* dry delay line aligned to oversampler (+ FIR) */
+    HxDelay h_dl;              /* linear band delay line (oversampler only) */
     /* two-band (bands = 2) state: LR4 crossover sections and a complete
      * gate/shaper/delay chain per sub-band (0 = low, 1 = high). This state
      * is not advanced when bands = 1, so the single-band path above is
@@ -150,11 +171,16 @@ typedef struct {
     HxBqC bb_lp_c, bb_res_c, bb_ap_c;
     HxBqC bb_lp_tgt, bb_res_tgt, bb_ap_tgt;
     HxBqC xo_lp_c, xo_hp_c; /* LR4 crossover sections (bands = 2 only) */
+    float fir_coef[HX_FIR_N]; /* linear-phase FIR coefficients (hp_hz) */
     int os_stages;
-    double dry_lat;
-    /* delay-line alignment: integer samples + fractional weights */
+    double dry_lat; /* oversampler latency only (the linear band alignment) */
+    /* delay-line alignment: integer samples + fractional weights. lat_* is
+     * the oversampler latency (bands h_dl/h_dl2); dry_* is lat_* plus the
+     * linear-phase FIR delay when linear_phase is on (the dry path). */
     int lat_i, lat_span;
     float lat_w[8];
+    int dry_lat_i, dry_lat_span;
+    float dry_lat_w[8];
 
     HxCh c[HX_MAX_CH];
 
@@ -176,6 +202,10 @@ void hx_process(HxState *s, float *buf, int frames);
 
 /* Latency in base-rate frames the harmonic-creator oversampler adds. */
 double hx_os_latency(int os);
+/* Total output latency in base-rate frames: the oversampler latency plus
+ * HX_FIR_D when linear_phase is on (the FIR runs in the wet path before the
+ * gate, so its delay is always present in that mode). */
+double hx_total_latency(int os, int linear_phase);
 
 /* ---- presets ------------------------------------------------------------ */
 
@@ -187,6 +217,8 @@ const char *hx_meter_name(int meter);
 int  hx_meter_from_name(const char *name);
 const char *hx_stereo_name(int stereo);
 int  hx_stereo_from_name(const char *name);
+const char *hx_linear_phase_name(int linear_phase);
+int  hx_linear_phase_from_name(const char *name);
 /* Parse a key = value preset file. Returns 0, or -1 with err filled. */
 int  hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn);
 /* Look up ./presets/NAME.exc then $XDG_CONFIG_HOME/huruexciter/presets/NAME.exc */
