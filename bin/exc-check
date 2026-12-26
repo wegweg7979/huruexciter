@@ -19,6 +19,22 @@ for p in presets/*.exc; do
     echo "ok  $p"
 done
 
+echo "== --list-presets dedupes a preset present in both dirs"
+mkdir -p "$tmp/xdg/huruexciter/presets"
+cp presets/vocal.exc "$tmp/xdg/huruexciter/presets/vocal.exc"
+cp presets/tri_band.exc "$tmp/xdg/huruexciter/presets/mine.exc"
+XDG_CONFIG_HOME="$tmp/xdg" ./huruexciter --list-presets > "$tmp/list.txt"
+bundled=$(ls presets/*.exc | wc -l)
+if [ -n "$(sort "$tmp/list.txt" | uniq -d)" ]; then
+    echo "FAIL: --list-presets repeated names:"; cat "$tmp/list.txt"; exit 1
+fi
+if [ "$(wc -l < "$tmp/list.txt")" -ne $((bundled + 1)) ] \
+   || ! grep -qx mine "$tmp/list.txt" || ! grep -qx vocal "$tmp/list.txt"; then
+    echo "FAIL: --list-presets missing/extra names ($(wc -l < "$tmp/list.txt"), expected $((bundled + 1))):"
+    cat "$tmp/list.txt"; exit 1
+fi
+echo "ok  --list-presets lists each name once (bundled + user dir)"
+
 echo "== CLI overrides show up in print-config"
 ./huruexciter --print-config --preset vintage --mode ax --ax-mix 3.5 \
     --input-db -2 --output-db 1.5 --noise 4 --mains 60 --hp 900 \

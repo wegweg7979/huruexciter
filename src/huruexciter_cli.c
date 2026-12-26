@@ -114,8 +114,12 @@ static void list_presets(void)
     if (n > 1) qsort(names, n, sizeof(*names), cmp_names);
     for (size_t i = 0; i < n; ++i) {
         if (i == 0 || strcmp(names[i], names[i - 1]) != 0) printf("%s\n", names[i]);
-        free(names[i]);
     }
+    /* free only after the dedupe pass: freeing inside the loop above made
+     * the next iteration strcmp() against freed memory (glibc's tcache
+     * rewrites the chunk, so identical names compared unequal and every
+     * preset present in both dirs was listed twice) */
+    for (size_t i = 0; i < n; ++i) free(names[i]);
     free(names);
 }
 
