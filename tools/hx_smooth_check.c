@@ -37,6 +37,17 @@ static void fill_two(float *buf, int frames)
     }
 }
 
+/* Three-band probe: 1 kHz + 4.2 kHz + 9 kHz (0.07 peak each). */
+static void fill_three(float *buf, int frames)
+{
+    for (int i = 0; i < frames; ++i) {
+        double v = 0.07 * sin(2.0 * M_PI * 1000.0 * i / FS)
+                 + 0.07 * sin(2.0 * M_PI * 4200.0 * i / FS)
+                 + 0.07 * sin(2.0 * M_PI * 9000.0 * i / FS);
+        buf[2 * i] = buf[2 * i + 1] = (float)v;
+    }
+}
+
 /* Left-channel amplitude of an exact-frequency component (the window
  * length must hold an integer number of cycles). */
 static double tone_amp_l(const float *buf, int n, double freq)
@@ -479,6 +490,95 @@ int main(void)
               "and resettle (cur drive %.0f/thresh %.0f sentinel, %d "
               "non-finite, 12 kHz %+.2f dB vs the inherit warm-up)",
               (double)st.cur.hi_drive, (double)st.cur.lo_thresh, bad, back_db);
+        free(buf);
+    }
+
+    /* live three-band changes (bands 2 -> 3, mid_mix) are topology
+     * changes: they apply instantly on the next control block via
+     * hx_apply_rt, stay finite, and settle to the new topology. Probe:
+     * 1 kHz + 4.2 kHz + 9 kHz (0.07 each), MIX1, split 2500 / split2
+     * 6000 Hz, drive 18 dB; the 8.4 kHz level tracks the mid band's wet
+     * amount (in bands=2 the 4.2 kHz tone is in the high band). */
+    {
+        HxPreset base = p;
+        base.ax_mix = 10.0f;
+        base.bands = 2;
+        base.split_hz = 2500.0f;
+        base.split2_hz = 6000.0f;
+        base.mid_mix = 10.0f;
+        base.hi_mix = 10.0f;
+        base.drive_db = 18.0f;
+        HxState st;
+        hx_init(&st, FS, 2);
+        hx_apply(&st, &base);
+        const int stage = 9600, meas = 4800;
+
+        float *buf = (float *)malloc(sizeof(float) * 2 * (size_t)stage);
+        fill_three(buf, stage);
+        for (int pos = 0; pos < stage; pos += 128) {
+            int m = stage - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        double b84_b2 = tone_amp_l(buf + 2 * (stage - meas), meas, 8400.0);
+        int bad = count_nonfinite(buf, stage);
+        free(buf);
+
+        HxPreset target = base;
+        target.bands = 3;
+        hx_apply_rt(&st, &target);
+        buf = (float *)malloc(sizeof(float) * 2 * (size_t)stage);
+        fill_three(buf, stage);
+        hx_process(&st, buf, 64); /* one control block */
+        int instant_b3 = (st.cur.bands == 3);
+        for (int pos = 64; pos < stage; pos += 128) {
+            int m = stage - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        double b84_b3 = tone_amp_l(buf + 2 * (stage - meas), meas, 8400.0);
+        bad += count_nonfinite(buf, stage);
+        CHECK(instant_b3 && bad == 0 && b84_b3 > 0.0005,
+              "live bands 2 -> 3 applies instantly (cur %d after one block, "
+              "%d non-finite, settled 8.4 kHz %.4f vs %.4f in bands=2)",
+              st.cur.bands, bad, b84_b3, b84_b2);
+        free(buf);
+
+        target.mid_mix = 0.0f;
+        hx_apply_rt(&st, &target);
+        buf = (float *)malloc(sizeof(float) * 2 * (size_t)stage);
+        fill_three(buf, stage);
+        hx_process(&st, buf, 64);
+        int instant_mid = (st.cur.mid_mix == 0.0f);
+        for (int pos = 64; pos < stage; pos += 128) {
+            int m = stage - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        double b84_mid0 = tone_amp_l(buf + 2 * (stage - meas), meas, 8400.0);
+        bad = count_nonfinite(buf, stage);
+        double sep = 20.0 * log10((b84_mid0 + 1e-12) / (b84_b3 + 1e-12));
+        CHECK(instant_mid && bad == 0 && sep < -20.0,
+              "live mid_mix 10 -> 0 (bands=3) applies instantly and kills "
+              "the mid band (cur %.1f after one block, 8.4 kHz %+.1f dB "
+              "settled, %d non-finite)", (double)st.cur.mid_mix, sep, bad);
+        free(buf);
+
+        target.mid_mix = 10.0f;
+        target.bands = 2;
+        hx_apply_rt(&st, &target);
+        buf = (float *)malloc(sizeof(float) * 2 * (size_t)stage);
+        fill_three(buf, stage);
+        hx_process(&st, buf, 64);
+        int instant_back = (st.cur.bands == 2);
+        for (int pos = 64; pos < stage; pos += 128) {
+            int m = stage - pos; if (m > 128) m = 128;
+            hx_process(&st, buf + 2 * pos, m);
+        }
+        double b84_back = tone_amp_l(buf + 2 * (stage - meas), meas, 8400.0);
+        bad = count_nonfinite(buf, stage);
+        double back_db = 20.0 * log10((b84_back + 1e-12) / (b84_b2 + 1e-12));
+        CHECK(instant_back && bad == 0 && fabs(back_db) < 3.0,
+              "live bands 3 -> 2 applies instantly and resettles (cur %d, "
+              "%d non-finite, 8.4 kHz %+.2f dB vs the bands=2 warm-up)",
+              st.cur.bands, bad, back_db);
         free(buf);
     }
 

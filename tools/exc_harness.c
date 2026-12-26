@@ -17,7 +17,12 @@
  * per-band tuning overrides (lo/hi drive and threshold: drive/threshold
  * separation on the same probe, inherit == a number equal to the shared
  * value, bands=1 ignoring the overrides, clamps and the sentinel, preset
- * round-trip, extreme coexistence), and
+ * round-trip, extreme coexistence), the three-band split (two-crossover
+ * LR4 tree on a 1 kHz + 4.2 kHz + 9 kHz three-tone probe: per-band amount
+ * isolation, mid drive/threshold separation, inherit == shared numbers,
+ * AX summing all bands, MIX2's 0.45*AP form reconstructed sample-by-
+ * sample, the nested-sum dip between crossovers, clamps incl. the split2
+ * ordering rule, preset round-trip, extreme/chunk coexistence), and
  * the linear-phase FIR high-pass (magnitude vs the Butterworth target over
  * 20 Hz..18 kHz by engine tone probes and the coefficient DTFT, zero group
  * delay vs the minimum-phase biquad, the +HX_FIR_D dry-delay/latency growth,
@@ -203,6 +208,33 @@ static float *render_two(const HxPreset *p, double ampA, double ampB,
 static double two_amp(const float *buf, double freq)
 {
     return tone_amp(buf + 2 * 24000, 24000, freq);
+}
+
+/* Render the three-band probe: A 1000 Hz (low), B 4200 Hz (mid) and
+ * C 9000 Hz (high; its 2nd harmonic at 18 kHz is in band), identical in
+ * both channels, optionally in `chunk`-frame calls (chunk <= 0 = one
+ * call). Returns a malloc'd interleaved stereo buffer. Settled-second-half
+ * amplitudes come from two_amp() above: 3 kHz (A3), 8.4/12.6 kHz
+ * (B harmonics) and 18 kHz (C2) all complete integer cycles in the window. */
+static float *render_three(const HxPreset *p, double ampA, double ampB,
+                           double ampC, int total, int chunk)
+{
+    HxState st;
+    hx_init(&st, FS, 2);
+    hx_apply(&st, p);
+    float *buf = (float *)malloc(sizeof(float) * 2 * (size_t)total);
+    for (int i = 0; i < total; ++i) {
+        double v = ampA * sin(2.0 * M_PI * 1000.0 * i / FS)
+                 + ampB * sin(2.0 * M_PI * 4200.0 * i / FS)
+                 + ampC * sin(2.0 * M_PI * 9000.0 * i / FS);
+        buf[2 * i] = buf[2 * i + 1] = (float)v;
+    }
+    if (chunk <= 0) chunk = total;
+    for (int pos = 0; pos < total; pos += chunk) {
+        int m = total - pos; if (m > chunk) m = chunk;
+        hx_process(&st, buf + 2 * pos, m);
+    }
+    return buf;
 }
 
 static char g_print_buf[2048];
@@ -1583,6 +1615,457 @@ int main(void)
             free(ref); free(c512);
         }
         free(r_inh);
+    }
+
+    /* ---- three-band (bands = 3) split exciter ----
+     * Probe: A 1000 Hz, B 4200 Hz, C 9000 Hz, each 0.07 peak, split
+     * 2500 Hz, split2 6000 Hz, MIX1, input/output 0 dB, noise/hum off,
+     * drive 18 dB (all three per-band gates fully open at the default
+     * thresh -42 dB), oversampling 4x, 48 kHz, 1 s renders measured over
+     * the settled second half. Harmonics: A3 3 kHz, B 8.4/12.6 kHz,
+     * C2 18 kHz. The bands = 3 tree is low = LP4(split), mid =
+     * LP4(split2)(HP4(split)), high = HP4(split2)(HP4(split)). */
+    {
+        HxPreset tb3 = base;
+        tb3.mode = HX_MODE_MIX1;
+        tb3.ax_mix = 10.0f;
+        tb3.mid_mix = 10.0f;
+        tb3.hi_mix = 10.0f;
+        tb3.bands = 3;
+        tb3.split_hz = 2500.0f;
+        tb3.split2_hz = 6000.0f;
+        tb3.input_db = 0.0f;
+        tb3.output_db = 0.0f;
+        tb3.noise = 0.0f;
+        tb3.mains_hz = 0;
+        tb3.drive_db = 18.0f;
+        tb3.thresh_db = -42.0f;
+        tb3.bb = 0.0f;
+        tb3.stereo = HX_STEREO_LR;
+        tb3.linear_phase = 0;
+        const int total = 48000;
+
+        HxPreset p_b1 = tb3; p_b1.bands = 1;
+        HxPreset p_b2 = tb3; p_b2.bands = 2;
+        float *r_b1 = render_three(&p_b1, 0.07, 0.07, 0.07, total, 0);
+        float *r_b2 = render_three(&p_b2, 0.07, 0.07, 0.07, total, 0);
+        float *r_b3 = render_three(&tb3, 0.07, 0.07, 0.07, total, 0);
+        double a3_1 = two_amp(r_b1, 3000.0), a3_2 = two_amp(r_b2, 3000.0);
+        double a3_3 = two_amp(r_b3, 3000.0);
+        double b84_1 = two_amp(r_b1, 8400.0), b84_2 = two_amp(r_b2, 8400.0);
+        double b84_3 = two_amp(r_b3, 8400.0);
+        double b126_3 = two_amp(r_b3, 12600.0);
+        double c18_1 = two_amp(r_b1, 18000.0), c18_2 = two_amp(r_b2, 18000.0);
+        double c18_3 = two_amp(r_b3, 18000.0);
+        int d31 = 0, d32 = 0, d21 = 0;
+        for (int i = 0; i < 2 * total; ++i) {
+            if (r_b3[i] != r_b1[i]) ++d31;
+            if (r_b3[i] != r_b2[i]) ++d32;
+            if (r_b2[i] != r_b1[i]) ++d21;
+        }
+        CHECK(d31 > 0 && d32 > 0 && d21 > 0 &&
+              b84_3 > b84_2 * 1.05 && c18_3 > c18_2 * 1.05,
+              "three-band differs from bands=2 and bands=1 (diffs %d/%d/%d "
+              "samples; A3 %.5f vs %.5f/%.5f, B8.4k %.5f vs %.5f/%.5f, "
+              "C18k %.5f vs %.5f/%.5f for bands 3/2/1)",
+              d31, d32, d21, a3_3, a3_2, a3_1, b84_3, b84_2, b84_1,
+              c18_3, c18_2, c18_1);
+        CHECK(a3_3 > 0.0005 && b84_3 > 0.002 && b126_3 > 0.0004 && c18_3 > 0.002,
+              "three-band ax=mid=hi=10 excites all three bands at once "
+              "(A3 %.5f, B8.4k %.5f, B12.6k %.5f, C18k %.5f)",
+              a3_3, b84_3, b126_3, c18_3);
+
+        /* amount isolation: zeroing one band's mix suppresses only that
+         * band's harmonics (the other bands' lines stay within 3 dB) */
+        {
+            HxPreset q = tb3; q.hi_mix = 0.0f;
+            float *r = render_three(&q, 0.07, 0.07, 0.07, total, 0);
+            double dc = 20.0 * log10((two_amp(r, 18000.0) + 1e-12) / (c18_3 + 1e-12));
+            double db8 = 20.0 * log10((two_amp(r, 8400.0) + 1e-12) / (b84_3 + 1e-12));
+            double da3 = 20.0 * log10((two_amp(r, 3000.0) + 1e-12) / (a3_3 + 1e-12));
+            CHECK(dc < -20.0 && db8 > -3.0 && da3 > -3.0,
+                  "three-band hi_mix=0 suppresses C harmonics (18 kHz %+.1f dB "
+                  "vs all=10) while A/B stay (A3 %+.2f dB, B8.4k %+.2f dB)",
+                  dc, da3, db8);
+            free(r);
+        }
+        {
+            HxPreset q = tb3; q.mid_mix = 0.0f;
+            float *r = render_three(&q, 0.07, 0.07, 0.07, total, 0);
+            double db8 = 20.0 * log10((two_amp(r, 8400.0) + 1e-12) / (b84_3 + 1e-12));
+            double db12 = 20.0 * log10((two_amp(r, 12600.0) + 1e-12) / (b126_3 + 1e-12));
+            double da3 = 20.0 * log10((two_amp(r, 3000.0) + 1e-12) / (a3_3 + 1e-12));
+            double dc = 20.0 * log10((two_amp(r, 18000.0) + 1e-12) / (c18_3 + 1e-12));
+            CHECK(db8 < -20.0 && db12 < -20.0 && da3 > -3.0 && dc > -3.0,
+                  "three-band mid_mix=0 suppresses B harmonics (8.4 kHz %+.1f dB, "
+                  "12.6 kHz %+.1f dB vs all=10) while A/C stay (A3 %+.2f dB, "
+                  "C18k %+.2f dB)", db8, db12, da3, dc);
+            free(r);
+        }
+        {
+            HxPreset q = tb3; q.ax_mix = 0.0f;
+            float *r = render_three(&q, 0.07, 0.07, 0.07, total, 0);
+            double da3 = 20.0 * log10((two_amp(r, 3000.0) + 1e-12) / (a3_3 + 1e-12));
+            double da2 = 20.0 * log10((two_amp(r, 2000.0) + 1e-12) /
+                                       (two_amp(r_b3, 2000.0) + 1e-12));
+            double db8 = 20.0 * log10((two_amp(r, 8400.0) + 1e-12) / (b84_3 + 1e-12));
+            double dc = 20.0 * log10((two_amp(r, 18000.0) + 1e-12) / (c18_3 + 1e-12));
+            CHECK(da3 < -20.0 && da2 < -20.0 && db8 > -3.0 && dc > -3.0,
+                  "three-band ax_mix=0 suppresses A harmonics (3 kHz %+.1f dB, "
+                  "2 kHz %+.1f dB vs all=10) while B/C stay (B8.4k %+.2f dB, "
+                  "C18k %+.2f dB)", da3, da2, db8, dc);
+            free(r);
+        }
+
+        /* per-band drive: mid_drive 30 vs 0 (shared drive 18 dB) moves
+         * only the mid band's harmonics */
+        {
+            HxPreset q30 = tb3; q30.mid_drive = 30.0f;
+            HxPreset q0 = tb3; q0.mid_drive = 0.0f;
+            float *r30 = render_three(&q30, 0.07, 0.07, 0.07, total, 0);
+            float *r0 = render_three(&q0, 0.07, 0.07, 0.07, total, 0);
+            double db84 = 20.0 * log10((two_amp(r30, 8400.0) + 1e-12) /
+                                       (two_amp(r0, 8400.0) + 1e-12));
+            double db126 = 20.0 * log10((two_amp(r30, 12600.0) + 1e-12) /
+                                        (two_amp(r0, 12600.0) + 1e-12));
+            double da3 = 20.0 * log10((two_amp(r30, 3000.0) + 1e-12) /
+                                      (two_amp(r0, 3000.0) + 1e-12));
+            double dc18 = 20.0 * log10((two_amp(r30, 18000.0) + 1e-12) /
+                                       (two_amp(r0, 18000.0) + 1e-12));
+            CHECK(db84 > 10.0 && db126 > 20.0 && fabs(da3) < 3.0 && fabs(dc18) < 3.0,
+                  "three-band mid_drive 30 vs 0: B harmonics move strongly "
+                  "(8.4 kHz %+.1f dB, 12.6 kHz %+.1f dB) while A/C do not "
+                  "(A3 %+.2f dB, C18k %+.2f dB)", db84, db126, da3, dc18);
+            free(r30); free(r0);
+        }
+
+        /* per-band threshold: -6 dBFS on a band keeps its gate shut at
+         * these levels while -45 dBFS opens it; only the selected band
+         * excites, and swapping the open band swaps the excitation */
+        {
+            HxPreset q = tb3;
+            q.lo_thresh = -6.0f; q.hi_thresh = -6.0f; q.mid_thresh = -45.0f;
+            float *r = render_three(&q, 0.07, 0.07, 0.07, total, 0);
+            double db8 = 20.0 * log10((two_amp(r, 8400.0) + 1e-12) / (b84_3 + 1e-12));
+            double da3 = 20.0 * log10((two_amp(r, 3000.0) + 1e-12) / (a3_3 + 1e-12));
+            double dc = 20.0 * log10((two_amp(r, 18000.0) + 1e-12) / (c18_3 + 1e-12));
+            CHECK(db8 > -3.0 && da3 < -20.0 && dc < -20.0,
+                  "three-band thresh mid-only (lo/hi -6, mid -45 dBFS): only "
+                  "the mid band excites (B8.4k %+.2f dB, A3 %+.1f dB, C18k "
+                  "%+.1f dB vs all-inherit)", db8, da3, dc);
+            free(r);
+
+            q.lo_thresh = -45.0f; q.hi_thresh = -6.0f; q.mid_thresh = -6.0f;
+            r = render_three(&q, 0.07, 0.07, 0.07, total, 0);
+            double la3 = 20.0 * log10((two_amp(r, 3000.0) + 1e-12) / (a3_3 + 1e-12));
+            double lb8 = 20.0 * log10((two_amp(r, 8400.0) + 1e-12) / (b84_3 + 1e-12));
+            double lc = 20.0 * log10((two_amp(r, 18000.0) + 1e-12) / (c18_3 + 1e-12));
+            CHECK(la3 > -3.0 && lb8 < -20.0 && lc < -20.0,
+                  "three-band thresh low-only (swap): only the low band "
+                  "excites (A3 %+.2f dB, B8.4k %+.1f dB, C18k %+.1f dB vs "
+                  "all-inherit)", la3, lb8, lc);
+            free(r);
+
+            q.lo_thresh = -6.0f; q.hi_thresh = -45.0f; q.mid_thresh = -6.0f;
+            r = render_three(&q, 0.07, 0.07, 0.07, total, 0);
+            double ha3 = 20.0 * log10((two_amp(r, 3000.0) + 1e-12) / (a3_3 + 1e-12));
+            double hb8 = 20.0 * log10((two_amp(r, 8400.0) + 1e-12) / (b84_3 + 1e-12));
+            double hc = 20.0 * log10((two_amp(r, 18000.0) + 1e-12) / (c18_3 + 1e-12));
+            CHECK(hc > -3.0 && ha3 < -20.0 && hb8 < -10.0,
+                  "three-band thresh high-only (swap): only the high band "
+                  "excites (C18k %+.2f dB, A3 %+.1f dB, B8.4k %+.1f dB vs "
+                  "all-inherit)", hc, ha3, hb8);
+            free(r);
+        }
+
+        /* inherit: mid numbers equal to the shared drive/thresh render
+         * bit-identically to inherit, and lo=mid=hi=24 dB renders
+         * bit-identically to shared drive=24 dB */
+        {
+            HxPreset q = tb3;
+            q.mid_drive = 18.0f; q.mid_thresh = -42.0f;
+            float *r = render_three(&q, 0.07, 0.07, 0.07, total, 0);
+            int diff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (r[i] != r_b3[i]) ++diff;
+            CHECK(diff == 0,
+                  "three-band mid inherit == mid_drive/thresh numbers equal "
+                  "to drive/thresh (18 dB/-42 dB: %d differing samples)", diff);
+            free(r);
+
+            HxPreset qa = tb3, qb = tb3;
+            qa.drive_db = 24.0f;
+            qb.lo_drive = 24.0f; qb.mid_drive = 24.0f; qb.hi_drive = 24.0f;
+            float *ra = render_three(&qa, 0.07, 0.07, 0.07, total, 0);
+            float *rb2 = render_three(&qb, 0.07, 0.07, 0.07, total, 0);
+            diff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (ra[i] != rb2[i]) ++diff;
+            CHECK(diff == 0,
+                  "three-band lo=mid=hi=24 dB == shared drive=24 dB "
+                  "(%d differing samples)", diff);
+            free(ra); free(rb2);
+        }
+
+        /* AX sums all three bands unweighted (mixes ignored bit-for-bit);
+         * BP is the unchanged dry-only path (identical to bands=1) */
+        {
+            HxPreset ax0 = tb3, ax10 = tb3;
+            ax0.mode = ax10.mode = HX_MODE_AX;
+            ax0.ax_mix = ax0.mid_mix = ax0.hi_mix = 0.0f;
+            ax10.ax_mix = ax10.mid_mix = ax10.hi_mix = 10.0f;
+            float *xa = render_three(&ax0, 0.07, 0.07, 0.07, total, 0);
+            float *xb = render_three(&ax10, 0.07, 0.07, 0.07, total, 0);
+            int xdiff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (xa[i] != xb[i]) ++xdiff;
+            CHECK(xdiff == 0 && two_amp(xa, 3000.0) > 0.0005 &&
+                  two_amp(xa, 8400.0) > 0.002 && two_amp(xa, 18000.0) > 0.002,
+                  "three-band AX ignores ax/mid/hi mixes and sums all bands "
+                  "(%d differing samples, A3 %.5f, B8.4k %.5f, C18k %.5f)",
+                  xdiff, two_amp(xa, 3000.0), two_amp(xa, 8400.0),
+                  two_amp(xa, 18000.0));
+            free(xa); free(xb);
+
+            HxPreset bp1 = tb3, bp3 = tb3;
+            bp1.mode = bp3.mode = HX_MODE_BP;
+            bp1.bands = 1; bp3.bands = 3;
+            float *r1 = render_three(&bp1, 0.07, 0.07, 0.07, total, 0);
+            float *r3 = render_three(&bp3, 0.07, 0.07, 0.07, total, 0);
+            int bdiff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (r1[i] != r3[i]) ++bdiff;
+            CHECK(bdiff == 0,
+                  "three-band BP is unchanged (dry-only, identical to "
+                  "bands=1: %d differing samples)", bdiff);
+            free(r1); free(r3);
+        }
+
+        /* MIX2 form, reconstructed sample-by-sample: with all mixes at 10
+         * the AX render is exactly the wet the MIX2 allpass sees, the
+         * all-zero-mix MIX1 render is exactly dry_d, so MIX2 must equal
+         * dry_d + 0.45*AP[wet] with the engine's own allpass coefficients */
+        {
+            HxPreset pm2 = tb3; pm2.mode = HX_MODE_MIX2;
+            HxPreset pdry = tb3; pdry.ax_mix = pdry.mid_mix = pdry.hi_mix = 0.0f;
+            HxPreset pax = tb3; pax.mode = HX_MODE_AX;
+            float *rm2 = render_three(&pm2, 0.07, 0.07, 0.07, total, 0);
+            float *rd = render_three(&pdry, 0.07, 0.07, 0.07, total, 0);
+            float *rw = render_three(&pax, 0.07, 0.07, 0.07, total, 0);
+            HxState sap;
+            hx_init(&sap, FS, 2);
+            hx_apply(&sap, &pm2);
+            HxBqC apc = sap.ap_c;
+            double z1 = 0.0, z2 = 0.0, mx = 0.0;
+            for (int i = 0; i < total; ++i) {
+                double x = (double)rw[2 * i];
+                double y = apc.b0 * x + z1;
+                z1 = apc.b1 * x - apc.a1 * y + z2;
+                z2 = apc.b2 * x - apc.a2 * y;
+                float pred = rd[2 * i] + 0.45f * (float)y;
+                double d = fabs((double)pred - (double)rm2[2 * i]);
+                if (d > mx) mx = d;
+            }
+            CHECK(mx < 1e-5,
+                  "three-band MIX2 is dry + 0.45*AP[weighted wet] (reconstructed "
+                  "from the AX wet and the all-zero-mix dry: max diff %.2e)", mx);
+            free(rm2); free(rd); free(rw);
+        }
+
+        /* linear nested sum: each crossover pair is an allpass, but the
+         * three-band sum is not flat between the crossovers (small-signal
+         * AX, gates shut): at 4 kHz it dips about 1.6 dB below the
+         * single-band magnitude, at 1 kHz it matches */
+        {
+            HxPreset lin1 = tb3, lin3 = tb3;
+            lin1.mode = lin3.mode = HX_MODE_AX;
+            lin1.bands = 1; lin3.bands = 3;
+            double g1_4k = measure_gain_db(&lin1, 4000.0, 0.002, 0.3, 0.5);
+            double g3_4k = measure_gain_db(&lin3, 4000.0, 0.002, 0.3, 0.5);
+            double g1_1k = measure_gain_db(&lin1, 1000.0, 0.002, 0.5, 0.5);
+            double g3_1k = measure_gain_db(&lin3, 1000.0, 0.002, 0.5, 0.5);
+            CHECK(fabs((g3_4k - g1_4k) + 1.63) < 0.3 && fabs(g3_1k - g1_1k) < 0.1,
+                  "three-band linear sum dips between crossovers, not an "
+                  "allpass (AX 4 kHz: bands=3 %+.2f dB vs bands=1 %+.2f dB; "
+                  "1 kHz: %+.2f vs %+.2f dB)", g3_4k, g1_4k, g3_1k, g1_1k);
+        }
+
+        /* clamps: bands outside 1..3 -> 1; split2 500..10000 with the
+         * ordering rule split2 <= split -> min(10000, 2*split); mid_mix
+         * 0..10; mid_drive/mid_thresh like drive/thresh, sentinel kept */
+        {
+            HxPreset c = tb3;
+            c.bands = 0; hx_preset_clamp(&c); int b0 = c.bands;
+            c.bands = 4; hx_preset_clamp(&c); int b4 = c.bands;
+            c.bands = 3; hx_preset_clamp(&c); int b3ok = c.bands;
+            c.split_hz = 2500.0f; c.split2_hz = 100.0f; hx_preset_clamp(&c);
+            double s2_lo = c.split2_hz;
+            c.split2_hz = 99999.0f; hx_preset_clamp(&c);
+            double s2_hi = c.split2_hz;
+            c.split2_hz = 2000.0f; hx_preset_clamp(&c);
+            double s2_ord = c.split2_hz;
+            c.split_hz = 6000.0f; c.split2_hz = 6000.0f; hx_preset_clamp(&c);
+            double s2_eq = c.split2_hz;
+            c.split_hz = 2500.0f; c.split2_hz = 6000.0f; hx_preset_clamp(&c);
+            double s2_ok = c.split2_hz;
+            CHECK(b0 == 1 && b4 == 1 && b3ok == 3 && s2_lo == 5000.0 &&
+                  s2_hi == 10000.0 && s2_ord == 5000.0 && s2_eq == 10000.0 &&
+                  s2_ok == 6000.0,
+                  "three-band clamp (bands 0/4 -> %d/%d, 3 -> %d; split2 "
+                  "100 -> %.0f Hz via the ordering rule, 99999 -> %.0f, "
+                  "2000 -> %.0f, split=split2=6000 -> %.0f, 6000 kept %.0f)",
+                  b0, b4, b3ok, s2_lo, s2_hi, s2_ord, s2_eq, s2_ok);
+
+            c.mid_mix = 99.0f; c.mid_drive = 99.0f; c.mid_thresh = 10.0f;
+            hx_preset_clamp(&c);
+            double mm_hi = c.mid_mix, md_hi = c.mid_drive, mt_hi = c.mid_thresh;
+            c.mid_mix = -1.0f; c.mid_drive = -5.0f; c.mid_thresh = -90.0f;
+            hx_preset_clamp(&c);
+            double mm_lo = c.mid_mix, md_lo = c.mid_drive, mt_lo = c.mid_thresh;
+            c.mid_drive = HX_DRIVE_INHERIT; c.mid_thresh = HX_THRESH_INHERIT;
+            hx_preset_clamp(&c);
+            HxPreset def;
+            hx_preset_default(&def);
+            CHECK(mm_hi == 10.0 && mm_lo == 0.0 && md_hi == 30.0 && md_lo == 0.0 &&
+                  mt_hi == 0.0 && mt_lo == -60.0 &&
+                  c.mid_drive == HX_DRIVE_INHERIT &&
+                  c.mid_thresh == HX_THRESH_INHERIT &&
+                  def.bands == 1 && def.split2_hz == 6000.0f && def.mid_mix == 5.0f &&
+                  def.mid_drive == HX_DRIVE_INHERIT &&
+                  def.mid_thresh == HX_THRESH_INHERIT,
+                  "three-band mid clamp (mid_mix 99/-1 -> %.1f/%.1f, mid_drive "
+                  "99/-5 -> %.1f/%.1f dB, mid_thresh 10/-90 -> %.1f/%.1f dB), "
+                  "sentinel preserved, defaults split2 %.0f/mid_mix %.1f/inherit",
+                  mm_hi, mm_lo, md_hi, md_lo, mt_hi, mt_lo,
+                  (double)def.split2_hz, (double)def.mid_mix);
+        }
+
+        /* preset round-trip incl. print, the split_hi alias, and old
+         * files without the new keys (bands=1 defaults, and a bands=2
+         * file rendering exactly as the bands=2 reference) */
+        {
+            HxPreset p = tb3;
+            p.split2_hz = 6500.0f; p.mid_mix = 7.5f;
+            p.mid_drive = 24.5f; p.mid_thresh = -30.0f;
+            const char *path = "exc_harness_3b_rt.exc";
+            CHECK(hx_preset_save_file(path, &p) == 0, "three-band preset saves");
+            HxPreset got;
+            char err[256] = "";
+            int rc = hx_preset_parse_file(path, &got, err, sizeof(err));
+            CHECK(rc == 0 && got.bands == 3 && fabsf(got.split2_hz - 6500.0f) < 0.06f &&
+                  fabsf(got.mid_mix - 7.5f) < 0.01f &&
+                  fabsf(got.mid_drive - 24.5f) < 0.01f &&
+                  fabsf(got.mid_thresh + 30.0f) < 0.06f,
+                  "three-band preset round-trip (bands %d, split2 %.1f Hz, "
+                  "mid_mix %.2f, mid_drive %.2f, mid_thresh %.1f dB)",
+                  got.bands, (double)got.split2_hz, (double)got.mid_mix,
+                  (double)got.mid_drive, (double)got.mid_thresh);
+            remove(path);
+
+            g_print_buf[0] = 0; g_print_len = 0;
+            hx_preset_print(&p, collect_line, NULL);
+            CHECK(strstr(g_print_buf, "bands = 3\n") &&
+                  strstr(g_print_buf, "split2 = 6500.0\n") &&
+                  strstr(g_print_buf, "mid_mix = 7.50\n") &&
+                  strstr(g_print_buf, "mid_drive = 24.50\n") &&
+                  strstr(g_print_buf, "mid_thresh = -30.0\n"),
+                  "three-band keys print (bands/split2/mid_mix/mid_drive/mid_thresh)");
+
+            const char *pa = "exc_harness_3b_old.exc", *pb = "exc_harness_3b_alias.exc",
+                       *pc = "exc_harness_3b_old2.exc";
+            const char *head =
+                "mode = mix1\nmeter = out\ninput = 0.00\nax_mix = 10.00\n"
+                "output = 0.00\nnoise = 0.00\nmains = off\nhp = 800.0\n"
+                "drive = 18.00\nbias = 0.350\nthresh = -42.0\nphase = 1250.0\n"
+                "oversample = 4\n";
+            FILE *fa = fopen(pa, "w"), *fb = fopen(pb, "w"), *fc = fopen(pc, "w");
+            CHECK(fa && fb && fc, "three-band old/alias preset files written");
+            if (fa && fb && fc) {
+                fputs(head, fa);
+                fputs(head, fb);
+                fputs("bands = 3\nsplit = 2500.0\nsplit_hi = 7000.0\n", fb);
+                fputs(head, fc);
+                fputs("bands = 2\nsplit = 2500.0\nhi_mix = 10.00\n", fc);
+            }
+            if (fa) fclose(fa);
+            if (fb) fclose(fb);
+            if (fc) fclose(fc);
+            HxPreset qa, qb, qc;
+            err[0] = 0;
+            int ra = hx_preset_parse_file(pa, &qa, err, sizeof(err));
+            int rb = hx_preset_parse_file(pb, &qb, err, sizeof(err));
+            int rcc = hx_preset_parse_file(pc, &qc, err, sizeof(err));
+            CHECK(ra == 0 && qa.bands == 1 && qa.split2_hz == 6000.0f &&
+                  qa.mid_mix == 5.0f && qa.mid_drive == HX_DRIVE_INHERIT &&
+                  qa.mid_thresh == HX_THRESH_INHERIT &&
+                  rb == 0 && qb.bands == 3 && fabsf(qb.split2_hz - 7000.0f) < 0.06f &&
+                  rcc == 0 && qc.bands == 2 && qc.split2_hz == 6000.0f,
+                  "three-band old preset loads bands=1 + new-key defaults and "
+                  "split_hi alias parses (bands %d/%d/%d)", qa.bands, qb.bands,
+                  qc.bands);
+            float *ro = render_three(&qa, 0.07, 0.07, 0.07, total, 0);
+            int odiff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (ro[i] != r_b1[i]) ++odiff;
+            CHECK(odiff == 0,
+                  "three-band old preset renders exactly as bands=1 "
+                  "(%d differing samples)", odiff);
+            free(ro);
+            float *ro2 = render_three(&qc, 0.07, 0.07, 0.07, total, 0);
+            odiff = 0;
+            for (int i = 0; i < 2 * total; ++i) if (ro2[i] != r_b2[i]) ++odiff;
+            CHECK(odiff == 0,
+                  "old bands=2 preset (no new keys) renders exactly as the "
+                  "bands=2 reference (%d differing samples)", odiff);
+            free(ro2);
+            remove(pa); remove(pb); remove(pc);
+        }
+
+        /* coexistence/extreme: stereo=ms + linear_phase + noise/hum/bb
+         * with bands=3 at maximum drive, every mode finite and bounded */
+        {
+            int bad = 0;
+            double peak = 0.0;
+            int modes[4] = {HX_MODE_BP, HX_MODE_MIX1, HX_MODE_MIX2, HX_MODE_AX};
+            for (int k = 0; k < 4; ++k) {
+                HxPreset ex = tb3;
+                ex.mode = modes[k];
+                ex.stereo = HX_STEREO_MS;
+                ex.linear_phase = 1;
+                ex.drive_db = 36.0f; /* clamps to the 30 dB preset maximum */
+                ex.mid_drive = 30.0f;
+                ex.lo_drive = 0.0f; ex.hi_drive = 30.0f;
+                ex.lo_thresh = -60.0f; ex.mid_thresh = -60.0f; ex.hi_thresh = 0.0f;
+                ex.bias = 0.8f;
+                ex.input_db = 18.0f;
+                ex.output_db = 18.0f;
+                ex.noise = 10.0f;
+                ex.mains_hz = 60;
+                ex.bb = 10.0f;
+                float *eb = render_three(&ex, 0.07, 0.07, 0.07, total, 0);
+                for (int i = 0; i < 2 * total; ++i) {
+                    if (!isfinite(eb[i])) ++bad;
+                    if (fabs(eb[i]) > peak) peak = fabs(eb[i]);
+                }
+                free(eb);
+            }
+            CHECK(bad == 0 && peak < 100.0,
+                  "three-band extreme (drive 36->30 dB clamped, in/out +18 dB, "
+                  "MS + linear_phase + noise/hum + bb, mid_drive 30 dB, all "
+                  "modes) stays finite and bounded (peak %.1f, bad %d)",
+                  peak, bad);
+        }
+
+        /* chunk size does not change the render */
+        {
+            float *c512 = render_three(&tb3, 0.07, 0.07, 0.07, total, 512);
+            float *c7 = render_three(&tb3, 0.07, 0.07, 0.07, total, 7);
+            int d512 = 0, d7 = 0;
+            for (int i = 0; i < 2 * total; ++i) {
+                if (r_b3[i] != c512[i]) ++d512;
+                if (r_b3[i] != c7[i]) ++d7;
+            }
+            CHECK(d512 == 0 && d7 == 0,
+                  "three-band chunk-size invariance (512/7-frame chunks vs "
+                  "whole buffer: %d/%d differing samples)", d512, d7);
+            free(c512); free(c7);
+        }
+        free(r_b1); free(r_b2); free(r_b3);
     }
 
     /* ---- linear-phase (zero-phase FIR) exciter high-pass ----

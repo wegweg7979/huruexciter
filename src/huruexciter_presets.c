@@ -103,14 +103,18 @@ void hx_preset_default(HxPreset *p)
     p->bb_freq = 110.0f;
     p->bands = 1;
     p->split_hz = 2500.0f;
+    p->split2_hz = 6000.0f;
     p->hi_mix = 5.0f;
+    p->mid_mix = 5.0f;
     p->linear_phase = 0;
     /* per-band overrides default to inherit (the shared drive/thresh), so
      * a preset without the keys is exactly the pre-override behaviour */
     p->lo_drive = HX_DRIVE_INHERIT;
     p->hi_drive = HX_DRIVE_INHERIT;
+    p->mid_drive = HX_DRIVE_INHERIT;
     p->lo_thresh = HX_THRESH_INHERIT;
     p->hi_thresh = HX_THRESH_INHERIT;
+    p->mid_thresh = HX_THRESH_INHERIT;
 }
 
 void hx_preset_clamp(HxPreset *p)
@@ -134,16 +138,30 @@ void hx_preset_clamp(HxPreset *p)
         p->stereo = HX_STEREO_LR;
     p->bb = clampf(p->bb, 0.0f, 10.0f);
     p->bb_freq = clampf(p->bb_freq, 50.0f, 190.0f);
-    if (p->bands != 1 && p->bands != 2) p->bands = 1;
+    if (p->bands != 1 && p->bands != 2 && p->bands != 3) p->bands = 1;
     p->split_hz = clampf(p->split_hz, 500.0f, 10000.0f);
+    p->split2_hz = clampf(p->split2_hz, 500.0f, 10000.0f);
+    /* three-band ordering rule: the mid/high crossover must sit above the
+     * low/mid one, so if split2 <= split the mid/high crossover is moved
+     * up to split2 = min(10000, 2*split) (an octave above split, capped
+     * at the 10000 Hz maximum; at split = 10000 the cap leaves the two
+     * crossovers coincident). Applied unconditionally, so a preset that
+     * later switches to bands = 3 is already ordered. */
+    if (p->split2_hz <= p->split_hz) {
+        float up = p->split_hz * 2.0f;
+        p->split2_hz = up > 10000.0f ? 10000.0f : up;
+    }
     p->hi_mix = clampf(p->hi_mix, 0.0f, 10.0f);
+    p->mid_mix = clampf(p->mid_mix, 0.0f, 10.0f);
     if (p->linear_phase != 0 && p->linear_phase != 1) p->linear_phase = 0;
     /* per-band overrides clamp like drive/thresh, except that the inherit
      * sentinel itself is preserved */
     if (p->lo_drive != HX_DRIVE_INHERIT) p->lo_drive = clampf(p->lo_drive, 0.0f, 30.0f);
     if (p->hi_drive != HX_DRIVE_INHERIT) p->hi_drive = clampf(p->hi_drive, 0.0f, 30.0f);
+    if (p->mid_drive != HX_DRIVE_INHERIT) p->mid_drive = clampf(p->mid_drive, 0.0f, 30.0f);
     if (p->lo_thresh != HX_THRESH_INHERIT) p->lo_thresh = clampf(p->lo_thresh, -60.0f, 0.0f);
     if (p->hi_thresh != HX_THRESH_INHERIT) p->hi_thresh = clampf(p->hi_thresh, -60.0f, 0.0f);
+    if (p->mid_thresh != HX_THRESH_INHERIT) p->mid_thresh = clampf(p->mid_thresh, -60.0f, 0.0f);
 }
 
 static char *trim(char *s)
@@ -236,8 +254,13 @@ int hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn)
             p->bands = atoi(val);
         } else if (!strcmp(key, "split") || !strcmp(key, "split_hz")) {
             p->split_hz = (float)atof(val);
+        } else if (!strcmp(key, "split2") || !strcmp(key, "split2_hz") ||
+                   !strcmp(key, "split_hi")) {
+            p->split2_hz = (float)atof(val);
         } else if (!strcmp(key, "hi_mix")) {
             p->hi_mix = (float)atof(val);
+        } else if (!strcmp(key, "mid_mix")) {
+            p->mid_mix = (float)atof(val);
         } else if (!strcmp(key, "linear_phase")) {
             /* like stereo, anything that is not "on" clamps to off */
             p->linear_phase = !strcmp(val, "on") ? 1 : 0;
@@ -245,10 +268,14 @@ int hx_preset_parse_file(const char *path, HxPreset *p, char *err, size_t errn)
             p->lo_drive = !strcmp(val, "inherit") ? HX_DRIVE_INHERIT : (float)atof(val);
         } else if (!strcmp(key, "hi_drive")) {
             p->hi_drive = !strcmp(val, "inherit") ? HX_DRIVE_INHERIT : (float)atof(val);
+        } else if (!strcmp(key, "mid_drive")) {
+            p->mid_drive = !strcmp(val, "inherit") ? HX_DRIVE_INHERIT : (float)atof(val);
         } else if (!strcmp(key, "lo_thresh")) {
             p->lo_thresh = !strcmp(val, "inherit") ? HX_THRESH_INHERIT : (float)atof(val);
         } else if (!strcmp(key, "hi_thresh")) {
             p->hi_thresh = !strcmp(val, "inherit") ? HX_THRESH_INHERIT : (float)atof(val);
+        } else if (!strcmp(key, "mid_thresh")) {
+            p->mid_thresh = !strcmp(val, "inherit") ? HX_THRESH_INHERIT : (float)atof(val);
         } else {
             if (err) snprintf(err, errn, "%s:%d: unknown key '%s'", path, lineno, key);
             fclose(f);
@@ -306,15 +333,21 @@ int hx_preset_save_file(const char *path, const HxPreset *p)
     fprintf(f, "bb_freq = %.1f\n", (double)p->bb_freq);
     fprintf(f, "bands = %d\n", p->bands);
     fprintf(f, "split = %.1f\n", (double)p->split_hz);
+    fprintf(f, "split2 = %.1f\n", (double)p->split2_hz);
     fprintf(f, "hi_mix = %.2f\n", (double)p->hi_mix);
+    fprintf(f, "mid_mix = %.2f\n", (double)p->mid_mix);
     if (p->lo_drive == HX_DRIVE_INHERIT) fprintf(f, "lo_drive = inherit\n");
     else fprintf(f, "lo_drive = %.2f\n", (double)p->lo_drive);
     if (p->hi_drive == HX_DRIVE_INHERIT) fprintf(f, "hi_drive = inherit\n");
     else fprintf(f, "hi_drive = %.2f\n", (double)p->hi_drive);
+    if (p->mid_drive == HX_DRIVE_INHERIT) fprintf(f, "mid_drive = inherit\n");
+    else fprintf(f, "mid_drive = %.2f\n", (double)p->mid_drive);
     if (p->lo_thresh == HX_THRESH_INHERIT) fprintf(f, "lo_thresh = inherit\n");
     else fprintf(f, "lo_thresh = %.1f\n", (double)p->lo_thresh);
     if (p->hi_thresh == HX_THRESH_INHERIT) fprintf(f, "hi_thresh = inherit\n");
     else fprintf(f, "hi_thresh = %.1f\n", (double)p->hi_thresh);
+    if (p->mid_thresh == HX_THRESH_INHERIT) fprintf(f, "mid_thresh = inherit\n");
+    else fprintf(f, "mid_thresh = %.1f\n", (double)p->mid_thresh);
     fprintf(f, "linear_phase = %s\n", hx_linear_phase_name(p->linear_phase));
     return fclose(f) == 0 ? 0 : -1;
 }
@@ -359,7 +392,11 @@ void hx_preset_print(const HxPreset *p, void (*out)(const char *line, void *ud),
     out(line, ud);
     snprintf(line, sizeof(line), "split = %.1f", (double)p->split_hz);
     out(line, ud);
+    snprintf(line, sizeof(line), "split2 = %.1f", (double)p->split2_hz);
+    out(line, ud);
     snprintf(line, sizeof(line), "hi_mix = %.2f", (double)p->hi_mix);
+    out(line, ud);
+    snprintf(line, sizeof(line), "mid_mix = %.2f", (double)p->mid_mix);
     out(line, ud);
     if (p->lo_drive == HX_DRIVE_INHERIT) snprintf(line, sizeof(line), "lo_drive = inherit");
     else snprintf(line, sizeof(line), "lo_drive = %.2f", (double)p->lo_drive);
@@ -367,11 +404,17 @@ void hx_preset_print(const HxPreset *p, void (*out)(const char *line, void *ud),
     if (p->hi_drive == HX_DRIVE_INHERIT) snprintf(line, sizeof(line), "hi_drive = inherit");
     else snprintf(line, sizeof(line), "hi_drive = %.2f", (double)p->hi_drive);
     out(line, ud);
+    if (p->mid_drive == HX_DRIVE_INHERIT) snprintf(line, sizeof(line), "mid_drive = inherit");
+    else snprintf(line, sizeof(line), "mid_drive = %.2f", (double)p->mid_drive);
+    out(line, ud);
     if (p->lo_thresh == HX_THRESH_INHERIT) snprintf(line, sizeof(line), "lo_thresh = inherit");
     else snprintf(line, sizeof(line), "lo_thresh = %.1f", (double)p->lo_thresh);
     out(line, ud);
     if (p->hi_thresh == HX_THRESH_INHERIT) snprintf(line, sizeof(line), "hi_thresh = inherit");
     else snprintf(line, sizeof(line), "hi_thresh = %.1f", (double)p->hi_thresh);
+    out(line, ud);
+    if (p->mid_thresh == HX_THRESH_INHERIT) snprintf(line, sizeof(line), "mid_thresh = inherit");
+    else snprintf(line, sizeof(line), "mid_thresh = %.1f", (double)p->mid_thresh);
     out(line, ud);
     snprintf(line, sizeof(line), "linear_phase = %s",
              hx_linear_phase_name(p->linear_phase));

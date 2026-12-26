@@ -27,11 +27,21 @@
  * amount (the low band uses ax_mix, the high band hi_mix). bands = 1 (the
  * default) is the single-band path above, bit-identical.
  *
- * Per-band tuning (`bands = 2` only): lo_drive/hi_drive and lo_thresh/
- * hi_thresh optionally override drive_db/thresh_db per sub-band. The
- * sentinel values HX_DRIVE_INHERIT / HX_THRESH_INHERIT mean "inherit the
- * shared drive_db / thresh_db", so an absent key (the default) is exactly
- * the pre-override behaviour. With bands = 1 the overrides are unused.
+ * Three-band mode (`bands = 3`): a two-crossover LR4 tree splits h at
+ * split_hz and split2_hz into low = LP4(split)(h), mid =
+ * LP4(split2)(HP4(split)(h)) and high = HP4(split2)(HP4(split)(h)). Each
+ * crossover pair (LP4 + HP4) sums to an allpass, but the nested
+ * three-band sum is not flat between the crossovers (measured dip about
+ * -1.6 dB for split 2500 / split2 6000 Hz). Each sub-band runs its own
+ * gate/shaper chain with its own amount (ax_mix / mid_mix / hi_mix).
+ * bands = 2 is bit-identical to the two-band build above.
+ *
+ * Per-band tuning (`bands = 2`/`3` only): lo_drive/hi_drive (and mid_drive
+ * with bands = 3) and lo_thresh/hi_thresh (and mid_thresh) optionally
+ * override drive_db/thresh_db per sub-band. The sentinel values
+ * HX_DRIVE_INHERIT / HX_THRESH_INHERIT mean "inherit the shared drive_db /
+ * thresh_db", so an absent key (the default) is exactly the pre-override
+ * behaviour. With bands = 1 the overrides are unused.
  *
  * Linear-phase mode (`linear_phase = on`, preset/CLI tuning): the 2nd-order
  * Butterworth high-pass is replaced by a zero-phase (linear-phase) FIR with
@@ -87,8 +97,8 @@ typedef enum {
  * out-of-range values still clamp in (drive < 0 -> 0, thresh > 0 -> 0)
  * while the sentinel itself survives hx_preset_clamp() and reads back as
  * "inherit" in preset text. */
-#define HX_DRIVE_INHERIT  (-1000.0f) /* lo_drive / hi_drive: use drive_db */
-#define HX_THRESH_INHERIT (1000.0f)  /* lo_thresh / hi_thresh: use thresh_db */
+#define HX_DRIVE_INHERIT  (-1000.0f) /* lo_drive/mid_drive/hi_drive: use drive_db */
+#define HX_THRESH_INHERIT (1000.0f)  /* lo_thresh/mid_thresh/hi_thresh: use thresh_db */
 
 typedef struct {
     int mode;            /* HxMode */
@@ -109,16 +119,21 @@ typedef struct {
     int stereo;          /* HxStereo: LR (0, default) or MS (1) */
     float bb;            /* Big Bottom amount (0..10, 0 = off) */
     float bb_freq;       /* Big Bottom low-pass tune (50..190 Hz) */
-    int bands;           /* exciter sub-bands: 1 (default) or 2 */
-    float split_hz;      /* two-band crossover frequency (500..10000 Hz) */
-    float hi_mix;        /* high-band harmonic amount (0..10, bands=2 only) */
+    int bands;           /* exciter sub-bands: 1 (default), 2 or 3 */
+    float split_hz;      /* low crossover frequency (500..10000 Hz; bands>=2) */
+    float split2_hz;     /* mid/high crossover (500..10000 Hz, bands=3 only;
+                            clamped above split_hz, see hx_preset_clamp) */
+    float hi_mix;        /* high-band harmonic amount (0..10, bands>=2 only) */
+    float mid_mix;       /* mid-band harmonic amount (0..10, bands=3 only) */
     int linear_phase;    /* 0 = minimum-phase HPF (default), 1 = zero-phase FIR HPF */
-    float lo_drive;      /* low-band drive override (0..30 dB, bands=2 only;
+    float lo_drive;      /* low-band drive override (0..30 dB, bands>=2 only;
                             HX_DRIVE_INHERIT = use drive_db, the default) */
     float hi_drive;      /* high-band drive override (same range / sentinel) */
+    float mid_drive;     /* mid-band drive override (bands=3 only, same sentinel) */
     float lo_thresh;     /* low-band gate threshold override (-60..0 dBFS,
-                            bands=2 only; HX_THRESH_INHERIT = use thresh_db) */
+                            bands>=2 only; HX_THRESH_INHERIT = use thresh_db) */
     float hi_thresh;     /* high-band gate threshold override (same range) */
+    float mid_thresh;    /* mid-band gate threshold override (bands=3 only) */
 } HxPreset;
 
 /* Linear-phase exciter high-pass: a fixed odd-length symmetric FIR with the
@@ -165,14 +180,16 @@ typedef struct {
     int fir_pos;
     HxDelay dry_dl;            /* dry delay line aligned to oversampler (+ FIR) */
     HxDelay h_dl;              /* linear band delay line (oversampler only) */
-    /* two-band (bands = 2) state: LR4 crossover sections and a complete
-     * gate/shaper/delay chain per sub-band (0 = low, 1 = high). This state
-     * is not advanced when bands = 1, so the single-band path above is
+    /* multi-band (bands >= 2) state: LR4 crossover sections (xo_lp/xo_hp
+     * at split_hz, xo_lp2/xo_hp2 at split2_hz for bands = 3) and a complete
+     * gate/shaper/delay chain per sub-band position (bands = 2: 0 = low,
+     * 1 = high; bands = 3: 0 = low, 1 = mid, 2 = high). This state is not
+     * advanced when bands = 1, so the single-band path above is
      * bit-identical to a build without the mode. */
-    HxBqS xo_lp[2], xo_hp[2];
-    double gate_env2[2];
-    HxHb up2[2][3], dn2[2][3];
-    HxDelay h_dl2[2];
+    HxBqS xo_lp[2], xo_hp[2], xo_lp2[2], xo_hp2[2];
+    double gate_env2[3];
+    HxHb up2[3][3], dn2[3][3];
+    HxDelay h_dl2[3];
     uint32_t rng;              /* analog noise PRNG */
     float noise_lp;            /* hiss colouring one-pole */
     double hum_phase;          /* mains phase */
@@ -189,7 +206,8 @@ typedef struct {
     HxBqC hpf_tgt, ap_tgt;
     HxBqC bb_lp_c, bb_res_c, bb_ap_c;
     HxBqC bb_lp_tgt, bb_res_tgt, bb_ap_tgt;
-    HxBqC xo_lp_c, xo_hp_c; /* LR4 crossover sections (bands = 2 only) */
+    HxBqC xo_lp_c, xo_hp_c; /* LR4 crossover at split_hz (bands >= 2) */
+    HxBqC xo_lp2_c, xo_hp2_c; /* LR4 crossover at split2_hz (bands = 3 only) */
     float fir_coef[HX_FIR_N]; /* linear-phase FIR coefficients (hp_hz) */
     int os_stages;
     double dry_lat; /* oversampler latency only (the linear band alignment) */

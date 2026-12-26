@@ -174,6 +174,44 @@ void GuiTests::defaultsAndClamping()
     exc.setRawPreset(badPb);
     QCOMPARE(exc.rawPreset().lo_drive, HX_DRIVE_INHERIT);
     QCOMPARE(exc.rawPreset().lo_thresh, HX_THRESH_INHERIT);
+
+    /* three-band tuning (no face control): the model keeps bands=3 /
+     * split2 / mid_mix and the mid overrides, defaults are bands=1 /
+     * 6000 Hz / 5.0 / inherit, invalid bands clamp to 1, split2 clamps
+     * to 500..10000 and is raised above split (min(10000, 2*split)) */
+    QCOMPARE(exc.rawPreset().split2_hz, 6000.0f);
+    QCOMPARE(exc.rawPreset().mid_mix, 5.0f);
+    QCOMPARE(exc.rawPreset().mid_drive, HX_DRIVE_INHERIT);
+    QCOMPARE(exc.rawPreset().mid_thresh, HX_THRESH_INHERIT);
+    HxPreset bad3 = factoryPreset();
+    bad3.bands = 4;
+    bad3.split_hz = 2500.0f;
+    bad3.split2_hz = 99999.0f;
+    bad3.mid_mix = 99.0f;
+    bad3.mid_drive = 99.0f;
+    bad3.mid_thresh = -90.0f;
+    exc.setRawPreset(bad3);
+    QCOMPARE(exc.rawPreset().bands, 1);
+    QCOMPARE(exc.rawPreset().split2_hz, 10000.0f);
+    QCOMPARE(exc.rawPreset().mid_mix, 10.0f);
+    QCOMPARE(exc.rawPreset().mid_drive, 30.0f);
+    QCOMPARE(exc.rawPreset().mid_thresh, -60.0f);
+    bad3.bands = 3;
+    bad3.split2_hz = 100.0f;
+    bad3.mid_mix = -1.0f;
+    bad3.mid_drive = -5.0f;
+    bad3.mid_thresh = 10.0f;
+    exc.setRawPreset(bad3);
+    QCOMPARE(exc.rawPreset().bands, 3);
+    QCOMPARE(exc.rawPreset().split2_hz, 5000.0f); /* 100 -> 500, then 2*split */
+    QCOMPARE(exc.rawPreset().mid_mix, 0.0f);
+    QCOMPARE(exc.rawPreset().mid_drive, 0.0f);
+    QCOMPARE(exc.rawPreset().mid_thresh, 0.0f);
+    bad3.mid_drive = HX_DRIVE_INHERIT;
+    bad3.mid_thresh = HX_THRESH_INHERIT;
+    exc.setRawPreset(bad3);
+    QCOMPARE(exc.rawPreset().mid_drive, HX_DRIVE_INHERIT);
+    QCOMPARE(exc.rawPreset().mid_thresh, HX_THRESH_INHERIT);
 }
 
 void GuiTests::undoRedo()
@@ -232,14 +270,18 @@ void GuiTests::presetRoundTrip()
     p.stereo = HX_STEREO_MS;
     p.bb = 6.5f;
     p.bb_freq = 140.0f;
-    p.bands = 2;
+    p.bands = 3;
     p.split_hz = 3200.0f;
+    p.split2_hz = 7000.0f;
     p.hi_mix = 7.5f;
+    p.mid_mix = 2.5f;
     p.linear_phase = 1;
     p.lo_drive = 21.5f;
     p.hi_drive = HX_DRIVE_INHERIT;
+    p.mid_drive = 14.5f;
     p.lo_thresh = -30.0f;
     p.hi_thresh = -12.0f;
+    p.mid_thresh = HX_THRESH_INHERIT;
     p.meter = HX_METER_AX;
     exc.setRawPreset(p);
 
@@ -264,14 +306,18 @@ void GuiTests::presetRoundTrip()
     QVERIFY(qAbs(got.phase_hz - 1100.0f) < 1e-2);
     QVERIFY(qAbs(got.bb - 6.5f) < 1e-3);
     QVERIFY(qAbs(got.bb_freq - 140.0f) < 1e-2);
-    QCOMPARE(got.bands, 2);
+    QCOMPARE(got.bands, 3);
     QVERIFY(qAbs(got.split_hz - 3200.0f) < 1e-2);
+    QVERIFY(qAbs(got.split2_hz - 7000.0f) < 1e-2);
     QVERIFY(qAbs(got.hi_mix - 7.5f) < 1e-3);
+    QVERIFY(qAbs(got.mid_mix - 2.5f) < 1e-3);
     QCOMPARE(got.linear_phase, 1);
     QVERIFY(qAbs(got.lo_drive - 21.5f) < 1e-2);
     QCOMPARE(got.hi_drive, HX_DRIVE_INHERIT);
+    QVERIFY(qAbs(got.mid_drive - 14.5f) < 1e-2);
     QVERIFY(qAbs(got.lo_thresh + 30.0f) < 1e-2);
     QVERIFY(qAbs(got.hi_thresh + 12.0f) < 1e-2);
+    QCOMPARE(got.mid_thresh, HX_THRESH_INHERIT);
 }
 
 void GuiTests::sharedRoundTrip()
@@ -283,14 +329,18 @@ void GuiTests::sharedRoundTrip()
     p.noise = 3.0f;
     p.mains_hz = 60;
     p.stereo = HX_STEREO_MS;
-    p.bands = 2;
+    p.bands = 3;
     p.split_hz = 1800.0f;
+    p.split2_hz = 4500.0f;
     p.hi_mix = 3.25f;
+    p.mid_mix = 8.75f;
     p.linear_phase = 1;
     p.lo_drive = 9.0f;
     p.hi_drive = 27.0f;
+    p.mid_drive = 12.0f;
     p.lo_thresh = -18.0f;
     p.hi_thresh = HX_THRESH_INHERIT;
+    p.mid_thresh = -24.0f;
     exc.setRawPreset(p);
     exc.setAxMix(5.5);
     HxShared *sh = exc.shared();
@@ -300,14 +350,18 @@ void GuiTests::sharedRoundTrip()
     QCOMPARE(got.mode, (int)HX_MODE_AX);
     QCOMPARE(got.mains_hz, 60);
     QCOMPARE(got.stereo, (int)HX_STEREO_MS);
-    QCOMPARE(got.bands, 2);
+    QCOMPARE(got.bands, 3);
     QVERIFY(qAbs(got.split_hz - 1800.0f) < 1e-3);
+    QVERIFY(qAbs(got.split2_hz - 4500.0f) < 1e-3);
     QVERIFY(qAbs(got.hi_mix - 3.25f) < 1e-3);
+    QVERIFY(qAbs(got.mid_mix - 8.75f) < 1e-3);
     QCOMPARE(got.linear_phase, 1);
     QVERIFY(qAbs(got.lo_drive - 9.0f) < 1e-3);
     QVERIFY(qAbs(got.hi_drive - 27.0f) < 1e-3);
+    QVERIFY(qAbs(got.mid_drive - 12.0f) < 1e-3);
     QVERIFY(qAbs(got.lo_thresh + 18.0f) < 1e-3);
     QCOMPARE(got.hi_thresh, HX_THRESH_INHERIT);
+    QVERIFY(qAbs(got.mid_thresh + 24.0f) < 1e-3);
     QVERIFY(qAbs(got.ax_mix - 5.5f) < 1e-3);
     QVERIFY(qAbs(got.noise - 3.0f) < 1e-3);
 }
